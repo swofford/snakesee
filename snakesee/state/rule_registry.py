@@ -308,6 +308,21 @@ class RuleRegistry:
             if queue is not None:
                 self._queue_waits_by_queue.setdefault(queue, []).append(wait)
 
+    def copy_queue_waits_from(self, other: RuleRegistry) -> None:
+        """Replace this registry's queue waits with those of another registry.
+
+        Queue waits are only observed live, so they can't be reloaded from history.
+
+        Args:
+            other: Registry to copy the queue waits from.
+        """
+        with other._lock:
+            by_rule = {rule: list(waits) for rule, waits in other._queue_waits_by_rule.items()}
+            by_queue = {queue: list(waits) for queue, waits in other._queue_waits_by_queue.items()}
+        with self._lock:
+            self._queue_waits_by_rule = by_rule
+            self._queue_waits_by_queue = by_queue
+
     def queue_wait_for_rule(self, rule: str) -> float | None:
         """Median observed queue wait for a rule, or None if no data."""
         with self._lock:

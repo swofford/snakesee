@@ -1125,18 +1125,28 @@ def _determine_final_workflow_status(
 
 
 def _collect_filtered_completions(
-    all_completions: list[JobInfo],
+    metadata_dir: Path,
     log_path: Path | None,
     cutoff_time: float | None,
     log_reader: IncrementalLogReader | None,
+    completed_count: int = 0,
+    *,
+    _cached_lines: list[str] | None = None,
 ) -> list[JobInfo]:
-    """Collect and filter completions for the relevant timeframe.
+    """Collect the jobs that completed during one workflow run.
+
+    The run's own log is the primary source. The metadata directory holds a file for
+    every output the workflow ever produced, so scanning it on each poll can block for
+    many seconds; it is only consulted when the log says that jobs completed but
+    doesn't list them.
 
     Args:
-        all_completions: All parsed completions from metadata.
+        metadata_dir: Path to .snakemake/metadata/ directory.
         log_path: Path to the log file.
-        cutoff_time: Optional upper bound for filtering.
+        cutoff_time: Optional upper bound for filtering metadata.
         log_reader: Optional incremental log reader.
+        completed_count: Number of completed jobs according to the log's progress lines.
+        _cached_lines: Pre-read log lines (internal optimization).
 
     Returns:
         Filtered list of completed jobs.
@@ -1144,15 +1154,18 @@ def _collect_filtered_completions(
     if log_path is None:
         return []
 
-    filtered = _filter_completions_by_timeframe(all_completions, log_path, cutoff_time)
-    if filtered:
-        return filtered
-
     if log_reader is not None:
-        return log_reader.completed_jobs
+        completions = log_reader.completed_jobs
+    else:
+        completions = parse_completed_jobs_from_log(log_path, _cached_lines=_cached_lines)
+    if completions or completed_count == 0:
+        return completions
 
-    # No matching metadata - parse completions from the log file
-    return parse_completed_jobs_from_log(log_path)
+    from_metadata = _filter_completions_by_timeframe(
+        list(parse_metadata_files(metadata_dir)), log_path, cutoff_time
+    )
+    # Metadata doesn't record threads
+    return _augment_completions_with_threads(from_metadata, log_path, _cached_lines=_cached_lines)
 
 
 def _reconcile_job_lists(
@@ -1272,19 +1285,15 @@ def parse_workflow_state(
             except OSError:
                 pass
 
-    # Parse completed jobs for recent completions
-    metadata_dir = snakemake_dir / "metadata"
-    all_completions = list(parse_metadata_files(metadata_dir))
-
-    # Filter completions to the relevant timeframe
-    completions = _collect_filtered_completions(all_completions, log_path, cutoff_time, log_reader)
-
-    # Augment completions with threads from log (metadata doesn't have threads)
-    if log_path is not None and completions:
-        completions = _augment_completions_with_threads(
-            completions, log_path, _cached_lines=cached_lines
-        )
-
+    # Collect the jobs completed during this run
+    completions = _collect_filtered_completions(
+        snakemake_dir / "metadata",
+        log_path,
+        cutoff_time,
+        log_reader,
+        completed,
+        _cached_lines=cached_lines,
+    )
     completions.sort(key=lambda j: j.end_time or 0, reverse=True)
 
     # Parse running jobs from log file (provides rule names)

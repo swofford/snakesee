@@ -20,6 +20,9 @@ from textual.widgets import DataTable
 from textual.widgets import Footer
 from textual.widgets import Input
 from textual.widgets import Static
+from textual.worker import Worker
+from textual.worker import WorkerCancelled
+from textual.worker import get_current_worker
 
 from snakesee.constants import DEFAULT_REFRESH_RATE
 from snakesee.constants import MAX_REFRESH_RATE
@@ -31,6 +34,7 @@ from snakesee.models import WorkflowProgress
 from snakesee.tui.accessibility import ACCESSIBLE_CONFIG
 from snakesee.tui.accessibility import DEFAULT_CONFIG
 from snakesee.tui.accessibility import AccessibilityConfig
+from snakesee.tui.data_source import LoadedHistory
 from snakesee.tui.data_source import SortTableName
 from snakesee.tui.data_source import WorkflowDataSource
 from snakesee.tui.renderables import format_cost
@@ -162,6 +166,8 @@ class SnakeseeApp(App[None]):
     _easter_pending: bool = False
     _refresh_timer: Timer | None = None
     _last_poll: tuple[WorkflowProgress, TimeEstimate | None] | None = None
+    # (files loaded, total files) while the timing history is loading, else None
+    _history_progress: tuple[int, int] | None = None
 
     @property
     def last_poll(self) -> tuple[WorkflowProgress, TimeEstimate | None] | None:
@@ -308,12 +314,12 @@ class SnakeseeApp(App[None]):
     def action_toggle_estimation(self) -> None:
         """Toggle time estimation and re-initialize the estimator in a worker thread."""
         self._data.use_estimation = not self._data.use_estimation
-        self.run_worker(self._reinit_estimator, thread=True, exclusive=True)
+        self._start_history_load()
 
     def action_toggle_wildcard(self) -> None:
         """Toggle wildcard conditioning and re-initialize the estimator in a worker thread."""
         self._data.use_wildcard_conditioning = not self._data.use_wildcard_conditioning
-        self.run_worker(self._reinit_estimator, thread=True, exclusive=True)
+        self._start_history_load()
 
     def action_toggle_accessibility(self) -> None:
         """Toggle accessibility mode, updating the accessibility config and refreshing panels.
@@ -333,7 +339,7 @@ class SnakeseeApp(App[None]):
 
     def action_hard_refresh(self) -> None:
         """Re-initialize the estimator in a worker thread and refresh panels."""
-        self.run_worker(self._reinit_estimator, thread=True, exclusive=True)
+        self._start_history_load()
 
     def watch_refresh_rate(self, old: float, new: float) -> None:
         """Restart the polling timer when the refresh rate changes."""
@@ -342,6 +348,8 @@ class SnakeseeApp(App[None]):
         self._refresh_timer = self.set_interval(new, self._refresh_panels)
         self._data.refresh_rate = new
         self._data.update_cache_ttl()
+        # Confirm the new rate right away instead of at the next refresh
+        self._update_header()
 
     def action_rate_inc(self, delta: float) -> None:
         """Increase the refresh rate by ``delta`` seconds, clamped to MAX_REFRESH_RATE."""
@@ -389,18 +397,56 @@ class SnakeseeApp(App[None]):
         """
         self.current_log_index = max(0, self.current_log_index - step)
 
-    def _reinit_estimator(self) -> None:
-        """Re-initialize the estimator (runs on a worker thread) then refresh panels.
+    def _start_history_load(self) -> None:
+        """Load the timing history on a worker thread, replacing any load in progress."""
+        self._history_progress = (0, 0)
+        self.run_worker(self._load_history, thread=True, exclusive=True, group="history")
 
-        Loads silently: the Textual UI is already on screen, so the startup Rich
-        progress spinner would corrupt the display.
+    def _load_history(self) -> None:
+        """Load the timing history (runs on a worker thread), then switch to it.
 
-        The refresh bypasses the pause guard: every path here is an explicit user
-        action (Ctrl+R, estimation/wildcard toggles), so the result should render
-        even while auto-refresh is paused.
+        Threads can't be killed, so a cancelled load (superseded, or the app is
+        quitting) stops itself at the next progress report.
         """
-        self._data.init_estimator(show_progress=False)
-        self.call_from_thread(lambda: self._refresh_panels(ignore_pause=True))
+        worker = get_current_worker()
+
+        def report(current: int, total: int) -> None:
+            if worker.is_cancelled:
+                raise WorkerCancelled
+            self._history_progress = (current, total)
+
+        try:
+            history = self._data.load_history(progress_callback=report)
+        except WorkerCancelled:
+            return
+        if not worker.is_cancelled:
+            self.call_from_thread(self._finish_history_load, history, worker)
+
+    def _finish_history_load(self, history: LoadedHistory | None, worker: Worker[None]) -> None:
+        """Switch to the loaded history and repaint.
+
+        The refresh bypasses the pause guard: every load is an explicit user action
+        (startup, Ctrl+R, estimation/wildcard toggles), so the result should render
+        even while auto-refresh is paused.
+
+        Args:
+            history: The loaded history, or None if estimation is disabled.
+            worker: The worker that loaded it; ignored if since superseded.
+        """
+        if worker.is_cancelled:
+            return
+        self._history_progress = None
+        self._data.install_history(history)
+        self._refresh_panels(ignore_pause=True)
+
+    def _history_status(self) -> str | None:
+        """Describe the history load in progress, or return None if there is none."""
+        if self._history_progress is None:
+            return None
+        current, total = self._history_progress
+        if total == 0:
+            return "Loading history…"
+        return f"Loading history… {100 * current // total}%"
 
     def _sort_table_name(self) -> SortTableName | None:
         """Return the current sort target as the Literal alias the data source expects."""
@@ -572,6 +618,9 @@ class SnakeseeApp(App[None]):
         self.query_one("#failed", DataTable).add_columns("#", "Rule", "Job ID")
         self.query_one("#incomplete", DataTable).add_columns("Output File")
         self.query_one("#stats", DataTable).add_columns("Rule", "Thr", "Count", "Avg", "Std Dev")
+        if self._data.has_history():
+            self._data.history_pending = True
+            self._start_history_load()
         self._refresh_panels()
         # Start the polling timer now that the event loop is running. __init__ seeds
         # refresh_rate via set_reactive (no watcher), so this is the only timer created.
@@ -591,15 +640,7 @@ class SnakeseeApp(App[None]):
             return
         progress, estimate = self._data.poll_state()
         self._last_poll = (progress, estimate)
-        self.query_one("#header", Static).update(
-            make_header(
-                progress,
-                self._resolved_workflow_dir,
-                self.paused,
-                self._data.event_reader,
-                max_path_len=max(20, self.size.width - 80),
-            )
-        )
+        self._update_header()
         self.query_one("#progress", Static).update(
             make_progress_panel(
                 progress,
@@ -616,6 +657,25 @@ class SnakeseeApp(App[None]):
         self._populate_failed(progress)
         self._populate_incomplete(progress)
         self._populate_stats()
+
+    def _update_header(self) -> None:
+        """Redraw the header from the latest poll snapshot."""
+        if self._last_poll is None:
+            return
+        history_status = self._history_status()
+        # Leave room for the fixed fields; the loading status is only there at times
+        reserved = 125 + (len(history_status) + 5 if history_status is not None else 0)
+        self.query_one("#header", Static).update(
+            make_header(
+                self._last_poll[0],
+                self._resolved_workflow_dir,
+                self.paused,
+                self._data.event_reader,
+                max_path_len=max(20, self.size.width - reserved),
+                refresh_rate=self.refresh_rate,
+                history_status=history_status,
+            )
+        )
 
     def _populate_running(self, progress: WorkflowProgress) -> None:
         """Populate the running-jobs table from the current workflow progress."""

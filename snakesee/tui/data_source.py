@@ -16,8 +16,7 @@ import time
 from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
-from contextlib import AbstractContextManager
-from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
@@ -45,6 +44,7 @@ from snakesee.parser import parse_workflow_state
 from snakesee.plugins import parse_tool_progress
 from snakesee.plugins.base import ToolProgress
 from snakesee.state.paths import WorkflowPaths
+from snakesee.state.rule_registry import RuleRegistry
 from snakesee.state.workflow_state import WorkflowState
 from snakesee.validation import EventAccumulator
 from snakesee.validation import ValidationLogger
@@ -57,19 +57,20 @@ SortTableName = Literal["running", "completions", "pending", "stats"]
 logger = logging.getLogger(__name__)
 
 
-class _NullProgress:
-    """No-op stand-in for ``rich.progress.Progress`` used to load the estimator
-    silently at runtime, where rendering Rich output would corrupt the live
-    Textual display."""
+@dataclass(frozen=True)
+class LoadedHistory:
+    """Timing history loaded separately from the live workflow state.
 
-    def add_task(self, *args: Any, **kwargs: Any) -> int:
-        return 0
+    Attributes:
+        estimator: Estimator backed by ``rules``.
+        rules: Registry holding the historical timings.
+        started_at: Unix time at which loading began. Jobs that finished before it are
+            part of the history; later ones may not be.
+    """
 
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        pass
-
-
-_NULL_PROGRESS = _NullProgress()
+    estimator: TimeEstimator
+    rules: RuleRegistry
+    started_at: float
 
 
 def _parse_log_start_time(log_path: Path) -> float | None:
@@ -241,7 +242,12 @@ class WorkflowDataSource:
             workflow_dir=workflow_dir,
         )
 
-        self.init_estimator()
+        # Set while history is still to be loaded, so that jobs aren't given estimates
+        # based on defaults. The app loads the history in the background.
+        self.history_pending: bool = False
+        if self.use_estimation:
+            self._estimator = self._new_estimator(self._workflow_state.rules)
+            self._init_current_rules_from_log()
 
     # --------------------------------------------------- public properties
     @property
@@ -321,172 +327,130 @@ class WorkflowDataSource:
         return self._available_logs[0] if self._available_logs else None
 
     # ----------------------------------------------------------- estimator
-    def init_estimator(self, *, show_progress: bool = True) -> None:
-        """Initialize or reinitialize the time estimator.
-
-        At startup the load can take many seconds and the user needs feedback
-        before the App's compose() returns, so a transient Rich progress spinner
-        is rendered directly to the terminal. This is a pragmatic exception to the
-        data source being otherwise rendering-agnostic.
-
-        At runtime (re-init triggered by a key press while the Textual UI is
-        live), rendering Rich output would corrupt the display, so callers pass
-        ``show_progress=False`` to load silently.
-
-        Args:
-            show_progress: Render a transient Rich progress spinner during load.
-                Set False when the Textual UI is already running.
-        """
-        self._workflow_state.rules.clear()
-        self._workflow_state.jobs.clear()
-
-        if not self.use_estimation:
-            self._estimator = None
-            return
-
-        self._estimator = TimeEstimator(
+    def _new_estimator(self, rules: RuleRegistry) -> TimeEstimator:
+        """Create an estimator with the current settings on top of a rule registry."""
+        return TimeEstimator(
             use_wildcard_conditioning=self._use_wildcard_conditioning,
             weighting_strategy=self.weighting_strategy,
             half_life_logs=self.half_life_logs,
             half_life_days=self.half_life_days,
-            rule_registry=self._workflow_state.rules,
+            rule_registry=rules,
         )
 
-        metadata_dir = self.workflow_dir / ".snakemake" / "metadata"
-        has_metadata_fs = metadata_dir.exists()
-        has_profile = self.profile_path is not None and self.profile_path.exists()
-
-        # Check if there's anything to load (worth showing progress)
+    def has_history(self) -> bool:
+        """Whether there is any timing history worth loading."""
+        if not self.use_estimation:
+            return False
         paths = WorkflowPaths(self.workflow_dir)
-        has_metadata_db = paths.has_metadata_db
-        has_metadata = has_metadata_fs or has_metadata_db
-        log_paths = paths.find_all_logs()
+        return (
+            paths.has_metadata
+            or paths.has_metadata_db
+            or (self.profile_path is not None and self.profile_path.exists())
+            or bool(paths.find_all_logs())
+        )
 
-        # Skip loading entirely if there's nothing to load
-        if not has_metadata and not has_profile and not log_paths:
-            return
+    def load_history(
+        self, progress_callback: "ProgressCallback | None" = None
+    ) -> LoadedHistory | None:
+        """Load historical timings into a new estimator without touching live state.
 
-        # Render a real Rich progress spinner only at startup; load silently when
-        # the Textual UI is already on screen (a Rich render would corrupt it).
-        progress_cm: AbstractContextManager[Any]
-        if show_progress:
-            from rich.console import Console
-            from rich.progress import BarColumn
-            from rich.progress import MofNCompleteColumn
-            from rich.progress import Progress
-            from rich.progress import SpinnerColumn
-            from rich.progress import TextColumn
+        This can take minutes for workflows with many outputs. It is safe to run on a
+        worker thread while the workflow is being polled; pass the result to
+        :meth:`install_history` on the polling thread.
 
-            progress_cm = Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                MofNCompleteColumn(),
-                console=Console(),
-                transient=True,
-            )
-        else:
-            progress_cm = nullcontext(_NULL_PROGRESS)
+        Args:
+            progress_callback: Optional callback(current, total) for metadata loading.
+                The total is 0 until it is known. An exception raised by the callback
+                stops the load and propagates to the caller.
 
-        with progress_cm as progress:
-            # Load from profile first if available
-            if has_profile:
-                task = progress.add_task("Loading profile...", total=1)
-                try:
-                    from snakesee.profile import load_profile
+        Returns:
+            The loaded history, or None if estimation is disabled.
+        """
+        if not self.use_estimation:
+            return None
 
-                    assert self.profile_path is not None
-                    profile = load_profile(self.profile_path)
-                    self._estimator.rule_stats = profile.to_rule_stats()
-                except (OSError, ValueError) as e:
-                    # Log failure and fall back to metadata only
-                    logger.debug("Failed to load profile %s: %s", self.profile_path, e)
-                progress.update(task, completed=1)
+        started_at = time.time()
+        rules = RuleRegistry(config=self._workflow_state.config)
+        estimator = self._new_estimator(rules)
+        paths = WorkflowPaths(self.workflow_dir)
 
-            # Load metadata via persistence backend (supports both FS and DB)
+        if self.profile_path is not None and self.profile_path.exists():
+            from snakesee.profile import load_profile
+
+            try:
+                estimator.rule_stats = load_profile(self.profile_path).to_rule_stats()
+            except (OSError, ValueError) as e:
+                # Log failure and fall back to metadata only
+                logger.debug("Failed to load profile %s: %s", self.profile_path, e)
+
+        if paths.has_metadata or paths.has_metadata_db:
             from snakesee.persistence import detect_backend
 
-            backend = detect_backend(self.workflow_dir)
+            estimator.load_from_backend(
+                detect_backend(self.workflow_dir), progress_callback=progress_callback
+            )
+        timed_rules = set(estimator.rule_stats)
 
-            if has_metadata:
-                # Determine progress bar total from FS file count (DB has no cheap count)
-                if has_metadata_fs and not has_metadata_db:
-                    metadata_files = list(metadata_dir.rglob("*"))
-                    metadata_files = [f for f in metadata_files if f.is_file()]
-                    file_count = len(metadata_files)
-                else:
-                    file_count = 0
+        # Load historical timing from events file (complements metadata)
+        events_file = get_event_file_path(self.workflow_dir)
+        if events_file.exists():
+            estimator.load_from_events(events_file)
 
-                task = progress.add_task(
-                    "Loading metadata...", total=file_count if file_count > 0 else None
-                )
+        self._init_thread_stats_from_log(rules, paths.find_all_logs(), timed_rules)
+        return LoadedHistory(estimator=estimator, rules=rules, started_at=started_at)
 
-                def metadata_cb(current: int, _total: int) -> None:
-                    progress.update(task, completed=current)
+    def install_history(self, history: LoadedHistory | None) -> None:
+        """Switch to freshly loaded history, keeping the live job state.
 
-                self._estimator.load_from_backend(backend, progress_callback=metadata_cb)
+        Must run on the thread that calls :meth:`poll_state`.
 
-            timed_rules = set(self._estimator.rule_stats)
+        Args:
+            history: Result of :meth:`load_history`; None disables estimation.
+        """
+        self.history_pending = False
+        if history is None or not self.use_estimation:
+            self._estimator = None
+            return
 
-            # Load historical timing from events file (complements metadata)
-            events_file = get_event_file_path(self.workflow_dir)
-            if events_file.exists():
-                task = progress.add_task("Loading events...", total=1)
-                self._estimator.load_from_events(events_file)
-                progress.update(task, completed=1)
+        # Jobs that finished before the load began were read from the log or metadata.
+        # Later ones are recorded into the new registry by the next poll.
+        for job in self._workflow_state.jobs.completed():
+            job.stats_recorded = job.end_time is None or job.end_time < history.started_at
 
-            # Initialize thread stats from log parsing
-            if log_paths:
-                task = progress.add_task("Analyzing thread usage...", total=len(log_paths))
-                self._init_thread_stats_from_log(
-                    log_paths=log_paths,
-                    progress_callback=lambda current, _total: progress.update(
-                        task, completed=current
-                    ),
-                    timed_rules=timed_rules,
-                )
+        history.rules.copy_queue_waits_from(self._workflow_state.rules)
+        self._workflow_state.rules = history.rules
+        self._estimator = history.estimator
+        self._init_current_rules_from_log()
 
-            # Parse current rules (fast, no progress needed)
-            self._init_current_rules_from_log()
+    def init_estimator(self) -> None:
+        """Load historical timings and switch to them, blocking until done."""
+        self.install_history(self.load_history())
 
     def _init_thread_stats_from_log(
         self,
-        log_paths: list[Path] | None = None,
-        progress_callback: "ProgressCallback | None" = None,
-        timed_rules: "Collection[str]" = (),
+        rules: RuleRegistry,
+        log_paths: list[Path],
+        timed_rules: Collection[str],
     ) -> None:
         """Initialize thread stats from all log files (metadata doesn't have threads).
 
-        Populates the centralized RuleRegistry with thread-specific timing data.
         Snakemake doesn't log a thread count for single-threaded jobs; those are
         recorded only for rules that have no timings from another source.
 
         Args:
-            log_paths: Optional list of log paths to process (avoids re-discovering).
-            progress_callback: Optional callback(current, total) for progress reporting.
+            rules: Registry to record the timings in.
+            log_paths: Log files to process.
             timed_rules: Rules that already have timings from metadata or a profile.
         """
         from snakesee.parser import parse_completed_jobs_from_log
 
-        if log_paths is None:
-            paths = WorkflowPaths(self.workflow_dir)
-            log_paths = paths.find_all_logs()
-
-        if not log_paths:
-            return
-
-        total = len(log_paths)
-        for i, log_path in enumerate(log_paths):
-            if progress_callback is not None:
-                progress_callback(i + 1, total)
-
+        for log_path in log_paths:
             for job in parse_completed_jobs_from_log(log_path):
                 if job.duration is None:
                     continue
                 if job.threads is None and job.rule in timed_rules:
                     continue
-                # Record to centralized RuleRegistry (includes thread info)
-                self._workflow_state.rules.record_completion(
+                rules.record_completion(
                     rule=job.rule,
                     duration=job.duration,
                     timestamp=job.end_time or 0.0,
@@ -1273,7 +1237,7 @@ class WorkflowDataSource:
             remaining: float | None = None
             tool_progress: ToolProgress | None = None
 
-            if self._estimator is not None:
+            if self._estimator is not None and not self.history_pending:
                 # Use wildcard+thread-aware ETA when available
                 expected, variance = self._estimator.get_estimate_for_job(
                     rule=job.rule,
@@ -1521,8 +1485,6 @@ class WorkflowDataSource:
 
     def get_filtered_stats(self) -> list[RuleTimingStats]:
         """Get rule stats filtered by cutoff time if viewing historical log."""
-        from snakesee.parser import parse_metadata_files
-
         if self._cutoff_time is None:
             # Latest log: use stats from estimator, filtered by current workflow rules
             if self._estimator and self._estimator.rule_stats:
@@ -1536,17 +1498,19 @@ class WorkflowDataSource:
                 return list(self._estimator.rule_stats.values())
             return []
 
-        # Historical log: rebuild stats from metadata, filtering by cutoff time
-        metadata_dir = self.workflow_dir / ".snakemake" / "metadata"
+        # Historical log: keep only the runs that ended before the cutoff time
         stats_dict: dict[str, RuleTimingStats] = {}
-        for job in parse_metadata_files(metadata_dir):
-            if job.duration is not None and job.end_time is not None:
-                if job.end_time < self._cutoff_time:
-                    if job.rule not in stats_dict:
-                        stats_dict[job.rule] = RuleTimingStats(rule=job.rule)
-                    stats_dict[job.rule].durations.append(job.duration)
+        if self._estimator is not None:
+            for rule, stats in self._estimator.rule_stats.items():
+                durations = [
+                    duration
+                    for duration, end_time in zip(stats.durations, stats.timestamps, strict=False)
+                    if end_time < self._cutoff_time
+                ]
+                if durations:
+                    stats_dict[rule] = RuleTimingStats(rule=rule, durations=durations)
 
-        # If no metadata found, parse stats from log files up to the cutoff
+        # If no history is loaded, parse stats from log files up to the cutoff
         if not stats_dict:
             stats_dict = self._parse_stats_from_logs(self._cutoff_time)
 
@@ -1734,7 +1698,7 @@ class WorkflowDataSource:
         self._update_rule_stats_from_completions(progress)
 
         estimate = None
-        if self._estimator is not None:
+        if self._estimator is not None and not self.history_pending:
             estimate = self._estimator.estimate_remaining(progress)
 
         # Periodically clean up stale cache entries

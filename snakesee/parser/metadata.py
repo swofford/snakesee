@@ -159,15 +159,18 @@ def parse_metadata_files_full(
 
     This is more efficient than calling parse_metadata_files and
     collect_rule_code_hashes separately, as it reads each file only once.
+    The parsed files are not cached: callers reduce them to statistics, and keeping
+    them would take gigabytes for workflows with hundreds of thousands of outputs.
 
     Args:
         metadata_dir: Path to .snakemake/metadata/ directory.
         progress_callback: Optional callback(current, total) for progress reporting.
+            The total is 0 while the directory is still being listed.
 
     Yields:
         MetadataRecord instances containing timing and code hash data.
     """
-    for _path, data in iterate_metadata_files(metadata_dir, progress_callback):
+    for _path, data in iterate_metadata_files(metadata_dir, progress_callback, use_cache=False):
         rule = data.get("rule")
         if rule is None:
             continue

@@ -188,9 +188,9 @@ async def test_stats_cost_column_appears_with_cost(snakemake_dir: Path, tmp_path
     app = SnakeseeApp(workflow_dir=tmp_path)
     with patch.object(app._data, "poll_state", return_value=(progress, None)):
         async with app.run_test() as pilot:
-            await pilot.pause()
-            # Inject a rule stat + per-rule cost after mount (the initial refresh
-            # re-inits the estimator, which would clear pre-mount injections), then
+            await app.workers.wait_for_complete()
+            # Inject a rule stat + per-rule cost once the history has loaded (which
+            # replaces the rule stats), then
             # populate the stats table directly.
             if app._data._estimator is not None:
                 app._data._estimator.current_rules = None

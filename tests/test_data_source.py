@@ -3,11 +3,15 @@
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from snakesee.constants import DEFAULT_REFRESH_RATE
 from snakesee.estimator import TimeEstimator
+from snakesee.events import EventType
+from snakesee.events import SnakeseeEvent
 from snakesee.tui.data_source import WorkflowDataSource
 from snakesee.tui.data_source import _parse_log_start_time
+from tests.conftest import make_workflow_progress
 
 
 class TestWorkflowDataSourceConstruction:
@@ -270,39 +274,117 @@ class TestParseLogStartTime:
         assert _parse_log_start_time(tmp_path / "missing.log") is None
 
 
-class TestInitEstimatorProgressMode:
-    """Tests that estimator init renders progress only when asked to."""
+class TestHistoryLoading:
+    """History is loaded separately from the live state and then swapped in."""
 
-    def _workflow_with_log(self, tmp_path: Path) -> Path:
-        """Create a workflow dir with a log so the estimator load path runs.
+    LOG = """[Mon Dec 15 22:00:00 2025]
+rule align:
+    output: a.bam
+    jobid: 1
+    threads: 8
+[Mon Dec 15 22:10:00 2025]
+Finished jobid: 1 (Rule: align)
+1 of 3 steps (33%) done
+"""
 
-        The log must match ``*.snakemake.log`` to be discovered by WorkflowPaths.
-        """
+    def _data_source(self, tmp_path: Path) -> WorkflowDataSource:
+        """Create a data source for a workflow with one log, without loading history."""
         log_dir = tmp_path / ".snakemake" / "log"
         log_dir.mkdir(parents=True)
-        (log_dir / "2025-12-15T223430.snakemake.log").write_text("[Mon Dec 15 22:34:30 2025]\n")
-        return tmp_path
+        (log_dir / "2025-12-15T220000.snakemake.log").write_text(self.LOG)
+        return WorkflowDataSource(workflow_dir=tmp_path)
 
-    def test_silent_mode_does_not_render(self, tmp_path: Path) -> None:
-        """show_progress=False loads without instantiating a Rich Progress."""
-        from unittest.mock import patch
+    def test_load_leaves_live_state_alone(self, tmp_path: Path) -> None:
+        """Loading must not disturb the state being polled on another thread."""
+        ds = self._data_source(tmp_path)
+        ds.poll_state()
+        live_rules, live_estimator = ds._workflow_state.rules, ds._estimator
+        history = ds.load_history()
+        assert history is not None
+        assert ds._workflow_state.rules is live_rules
+        assert ds._estimator is live_estimator
+        assert len(ds._workflow_state.jobs) == 1
 
-        workflow_dir = self._workflow_with_log(tmp_path)
-        ds = WorkflowDataSource(workflow_dir=workflow_dir, use_estimation=True)
-        with patch("rich.progress.Progress") as mock_progress:
-            ds.init_estimator(show_progress=False)
-        mock_progress.assert_not_called()
+    def test_jobs_finishing_during_load_survive_swap(self, tmp_path: Path) -> None:
+        """Jobs known before the load count once; one that finishes meanwhile is kept."""
+        ds = self._data_source(tmp_path)
+        ds.poll_state()
+        history = ds.load_history()
+        assert history is not None
+
+        finished_at = history.started_at + 1.0
+        progress = ds.apply_events_to_progress(
+            make_workflow_progress(),
+            [
+                SnakeseeEvent(
+                    event_type=EventType.JOB_STARTED,
+                    timestamp=finished_at - 30.0,
+                    job_id=2,
+                    rule_name="sort",
+                ),
+                SnakeseeEvent(
+                    event_type=EventType.JOB_FINISHED,
+                    timestamp=finished_at,
+                    job_id=2,
+                    rule_name="sort",
+                    duration=30.0,
+                ),
+            ],
+        )
+        ds._workflow_state.rules.record_queue_wait("sort", 5.0)
+        ds.install_history(history)
+        ds._update_rule_stats_from_completions(progress)
+
         assert ds._estimator is not None
+        assert ds._estimator.rule_stats["align"].durations == [600.0]
+        assert ds._estimator.rule_stats["sort"].durations == [30.0]
+        assert ds._workflow_state.rules.queue_wait_for_rule("sort") == 5.0
+        assert ds._workflow_state.jobs.get_by_job_id("2") is not None
 
-    def test_startup_mode_renders(self, tmp_path: Path) -> None:
-        """show_progress=True renders a Rich Progress while loading."""
-        from unittest.mock import patch
+    def test_no_estimates_while_pending(self, tmp_path: Path) -> None:
+        """Default-based estimates are withheld until the history is in."""
+        ds = self._data_source(tmp_path)
+        ds.history_pending = True
+        assert ds.poll_state()[1] is None
+        ds.init_estimator()
+        assert ds.poll_state()[1] is not None
 
-        workflow_dir = self._workflow_with_log(tmp_path)
-        ds = WorkflowDataSource(workflow_dir=workflow_dir, use_estimation=True)
-        with patch("rich.progress.Progress") as mock_progress:
-            ds.init_estimator(show_progress=True)
-        mock_progress.assert_called_once()
+    def test_disabled_estimation_removes_estimator(self, tmp_path: Path) -> None:
+        """Reloading with estimation switched off drops the estimator."""
+        ds = self._data_source(tmp_path)
+        ds.use_estimation = False
+        ds.init_estimator()
+        assert ds._estimator is None
+
+    def test_finished_event_updates_logged_completion(self, tmp_path: Path) -> None:
+        """An event for a job that the log already lists must not add a second entry."""
+        ds = self._data_source(tmp_path)
+        progress, _ = ds.poll_state()
+        assert len(progress.recent_completions) == 1
+        event = SnakeseeEvent(
+            event_type=EventType.JOB_FINISHED,
+            timestamp=1000.0,
+            job_id=1,
+            rule_name="align",
+            duration=599.5,
+        )
+        (job,) = ds.apply_events_to_progress(progress, [event]).recent_completions
+        assert (job.job_id, job.duration) == ("1", 599.5)
+
+    def test_stats_for_older_log_respect_cutoff(self, tmp_path: Path) -> None:
+        """Older logs show only the runs before the cutoff, without reading metadata."""
+        ds = self._data_source(tmp_path)
+        ds.init_estimator()
+        rules = ds._workflow_state.rules
+        rules.clear()
+        rules.record_completion("align", duration=10.0, timestamp=100.0)
+        rules.record_completion("align", duration=20.0, timestamp=200.0)
+        rules.record_completion("sort", duration=30.0, timestamp=300.0)
+        ds._cutoff_time = 150.0
+        with patch("snakesee.utils.iterate_metadata_files") as scan:
+            stats = ds.get_filtered_stats()
+        scan.assert_not_called()
+        assert [(s.rule, s.durations) for s in stats] == [("align", [10.0])]
 
 
 class TestTimingsFromLogs:
@@ -333,7 +415,7 @@ Finished jobid: 2 (Rule: report)
             metadata_dir.mkdir()
             (metadata_dir / "output").write_text(json.dumps(metadata))
         ds = WorkflowDataSource(workflow_dir=tmp_path, use_estimation=True)
-        ds.init_estimator(show_progress=False)
+        ds.init_estimator()
         assert ds._estimator is not None
         return ds._estimator
 
@@ -378,8 +460,6 @@ class TestTotalJobsInference:
         self, snakemake_dir: Path, tmp_path: Path
     ) -> None:
         """total_jobs is inferred from expected_job_counts when no progress line exists."""
-        from unittest.mock import patch
-
         from tests.conftest import make_workflow_progress
 
         ds = WorkflowDataSource(workflow_dir=tmp_path)
@@ -397,8 +477,6 @@ class TestTotalJobsInference:
         self, snakemake_dir: Path, tmp_path: Path
     ) -> None:
         """pending_jobs reflects running jobs even before the first completion."""
-        from unittest.mock import patch
-
         from tests.conftest import make_job_info
         from tests.conftest import make_workflow_progress
 
@@ -416,8 +494,6 @@ class TestTotalJobsInference:
 
     def test_no_inference_without_estimator(self, snakemake_dir: Path, tmp_path: Path) -> None:
         """total_jobs stays 0 when there is no estimator to infer from."""
-        from unittest.mock import patch
-
         from tests.conftest import make_workflow_progress
 
         ds = WorkflowDataSource(workflow_dir=tmp_path, use_estimation=False)
@@ -434,8 +510,6 @@ class TestTotalJobsInference:
         self, snakemake_dir: Path, tmp_path: Path
     ) -> None:
         """A real total_jobs from the progress line is never overridden by inference."""
-        from unittest.mock import patch
-
         from tests.conftest import make_workflow_progress
 
         ds = WorkflowDataSource(workflow_dir=tmp_path)
@@ -454,8 +528,6 @@ class TestTotalJobsInference:
         expected_job_counts is parsed from the latest log, so grafting it onto an
         older run's progress would show the wrong total.
         """
-        from unittest.mock import patch
-
         from tests.conftest import make_workflow_progress
 
         ds = WorkflowDataSource(workflow_dir=tmp_path)

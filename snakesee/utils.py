@@ -35,6 +35,9 @@ DEFAULT_METADATA_WORKERS = 4
 # Only beneficial for network storage or very large directories
 PARALLEL_READ_THRESHOLD = 1000
 
+# Number of files listed between progress reports during a directory scan
+SCAN_PROGRESS_INTERVAL = 1000
+
 
 @dataclass(slots=True)
 class _MetadataFileInfo:
@@ -318,8 +321,20 @@ def _scan_single_dir(dir_path: Path, files: list[_MetadataFileInfo]) -> None:
         pass
 
 
-def _full_scandir(directory: Path) -> tuple[list[_MetadataFileInfo], dict[str, float]]:
-    """Full recursive scan, returning both file list and directory mtimes."""
+def _full_scandir(
+    directory: Path,
+    progress_callback: ProgressCallback | None = None,
+) -> tuple[list[_MetadataFileInfo], dict[str, float]]:
+    """Full recursive scan, returning both file list and directory mtimes.
+
+    Args:
+        directory: Directory to scan.
+        progress_callback: Optional callback(current, total), called after every
+            ``SCAN_PROGRESS_INTERVAL`` files with a total of 0 (not yet known).
+
+    Returns:
+        Tuple of (file list, directory path -> mtime).
+    """
     files: list[_MetadataFileInfo] = []
     dir_mtimes: dict[str, float] = {}
 
@@ -340,6 +355,11 @@ def _full_scandir(directory: Path) -> tuple[list[_MetadataFileInfo], dict[str, f
                                     inode=stat_result.st_ino,
                                 )
                             )
+                            if (
+                                progress_callback is not None
+                                and len(files) % SCAN_PROGRESS_INTERVAL == 0
+                            ):
+                                progress_callback(len(files), 0)
                         elif entry.is_dir(follow_symlinks=False):
                             _scan_recursive(Path(entry.path))
                     except OSError:
@@ -360,7 +380,12 @@ def get_scan_cache() -> _ScanCache:
     return _scan_cache
 
 
-def _scandir_files(directory: Path, *, use_scan_cache: bool = True) -> Sequence[_MetadataFileInfo]:
+def _scandir_files(
+    directory: Path,
+    *,
+    use_scan_cache: bool = True,
+    progress_callback: ProgressCallback | None = None,
+) -> Sequence[_MetadataFileInfo]:
     """Recursively scan directory for files, using cached results when possible.
 
     On the first call, performs a full recursive scan. On subsequent calls,
@@ -370,12 +395,13 @@ def _scandir_files(directory: Path, *, use_scan_cache: bool = True) -> Sequence[
     Args:
         directory: Directory to scan.
         use_scan_cache: If False, bypass the scan cache and do a full scan.
+        progress_callback: Optional callback(current, total) for full scans.
 
     Returns:
         Sequence of _MetadataFileInfo for all files found.
     """
     if not use_scan_cache:
-        files, _ = _full_scandir(directory)
+        files, _ = _full_scandir(directory, progress_callback)
         return files
     return _scan_cache.get_files(directory)
 
@@ -460,7 +486,9 @@ def iterate_metadata_files(
         return
 
     # Use fast scandir-based recursive scan (bypass scan cache when use_cache=False)
-    files = _scandir_files(metadata_dir, use_scan_cache=use_cache)
+    files = _scandir_files(
+        metadata_dir, use_scan_cache=use_cache, progress_callback=progress_callback
+    )
     if not files:
         return
 

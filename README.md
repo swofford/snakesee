@@ -16,6 +16,8 @@
 
 **A terminal UI for monitoring Snakemake workflows.**
 
+> **Note:** This is a fork of [fg-labs/snakesee](https://github.com/fg-labs/snakesee) with fixes for large workflows, time estimates and table layout. See [FORK_CHANGES.md](FORK_CHANGES.md) for how it differs. The badges and the PyPI and Bioconda packages refer to the upstream project.
+
 snakesee provides a Textual TUI dashboard for passively monitoring Snakemake workflows. It reads directly from the `.snakemake/` directory, requiring no special flags or configuration when running Snakemake.
 
 <p align="center">

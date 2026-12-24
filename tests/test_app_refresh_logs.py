@@ -1,13 +1,27 @@
 """Tests for refresh-rate and log-navigation bindings in SnakeseeApp."""
 
+import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from rich.console import Console
+from textual.widgets import Static
 
 from snakesee.constants import DEFAULT_REFRESH_RATE
 from snakesee.constants import MAX_REFRESH_RATE
 from snakesee.constants import MIN_REFRESH_RATE
 from snakesee.tui.app import SnakeseeApp
+from snakesee.tui.data_source import LoadedHistory
+from snakesee.types import ProgressCallback
+
+
+def _header_text(app: SnakeseeApp) -> str:
+    """Render the header widget's content to plain text."""
+    console = Console(width=200, color_system=None)
+    with console.capture() as capture:
+        console.print(app.query_one("#header", Static).content)
+    return capture.get()
 
 
 @pytest.mark.parametrize(
@@ -32,6 +46,47 @@ async def test_refresh_rate_keys(
         await pilot.pause()
         assert app.refresh_rate == pytest.approx(10.0 + delta)
         await pilot.press("q")
+
+
+async def test_refresh_rate_key_updates_header(snakemake_dir: Path, tmp_path: Path) -> None:
+    """The header shows a new rate at once, without waiting for the next refresh."""
+    app = SnakeseeApp(workflow_dir=tmp_path, refresh_rate=10.0)
+    async with app.run_test(size=(200, 50)) as pilot:
+        await app.workers.wait_for_complete()
+        with patch.object(app._data, "poll_state", side_effect=AssertionError("polled")):
+            await pilot.press("plus")
+            await pilot.pause()
+            header = _header_text(app)
+            assert "Every 10.5s" in header
+            assert "Parsing" in header, "the path crowds out the last field"
+        await pilot.press("q")
+
+
+async def test_history_loads_in_background(snakemake_dir: Path, tmp_path: Path) -> None:
+    """The UI is up and answers keys while the history is still loading."""
+    app = SnakeseeApp(workflow_dir=tmp_path, refresh_rate=60.0)
+    release = threading.Event()
+    load = app._data.load_history
+
+    def slow_load(progress_callback: ProgressCallback | None = None) -> LoadedHistory | None:
+        assert progress_callback is not None
+        progress_callback(25, 100)
+        release.wait(10)
+        return load(progress_callback)
+
+    with patch.object(app._data, "load_history", slow_load):
+        async with app.run_test(size=(200, 50)) as pilot:
+            await pilot.press("p")
+            await pilot.pause()
+            assert app.paused
+            assert "Loading history… 25%" in _header_text(app)
+            assert app._data.history_pending
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Loading history" not in _header_text(app)
+            assert not app._data.history_pending
+            await pilot.press("q")
 
 
 async def test_refresh_rate_clamped_min(snakemake_dir: Path, tmp_path: Path) -> None:

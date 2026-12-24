@@ -149,6 +149,8 @@ def make_header(
     paused: bool,
     event_reader: EventReader | None,
     max_path_len: int = 60,
+    refresh_rate: float | None = None,
+    history_status: str | None = None,
 ) -> Panel:
     """Create the header panel with workflow path and status.
 
@@ -161,6 +163,8 @@ def make_header(
         event_reader: Active event reader if using event-based monitoring, else None.
         max_path_len: Maximum characters to spend on the path before middle-truncating,
             so a long path can't crowd out the status fields.
+        refresh_rate: Seconds between automatic refreshes, or None to leave it out.
+        history_status: Progress of loading the timing history, or None if not loading.
 
     Returns:
         A Rich Panel containing the header text.
@@ -203,6 +207,13 @@ def make_header(
     if paused:
         header_text.append("  │  ")
         header_text.append("PAUSED", style="bold yellow")
+    elif refresh_rate is not None:
+        header_text.append("  │  Every ")
+        header_text.append(f"{refresh_rate:.1f}s", style=FG_BLUE)
+
+    if history_status is not None:
+        header_text.append("  │  ")
+        header_text.append(history_status, style="yellow")
 
     # Monitoring method indicator
     header_text.append("  │  ")

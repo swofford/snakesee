@@ -1,7 +1,9 @@
 """Tests for monitor parser functions."""
 
 import json
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from hypothesis import HealthCheck
@@ -1645,12 +1647,12 @@ class TestReconcileJobLists:
 class TestCollectFilteredCompletions:
     """Tests for _collect_filtered_completions helper."""
 
-    def test_returns_empty_for_no_log(self) -> None:
+    def test_returns_empty_for_no_log(self, tmp_path: Path) -> None:
         """Returns empty list when no log path."""
         from snakesee.parser.core import _collect_filtered_completions
 
         result = _collect_filtered_completions(
-            all_completions=[],
+            metadata_dir=tmp_path / "metadata",
             log_path=None,
             cutoff_time=None,
             log_reader=None,
@@ -1658,7 +1660,7 @@ class TestCollectFilteredCompletions:
         assert result == []
 
     def test_uses_log_reader_completions(self, tmp_path: Path) -> None:
-        """Uses log reader completions when available and no metadata match."""
+        """Uses the log reader's completions."""
         from snakesee.parser import IncrementalLogReader
         from snakesee.parser.core import _collect_filtered_completions
 
@@ -1674,9 +1676,8 @@ Finished job 1.
         reader = IncrementalLogReader(log_file)
         reader.read_new_lines()
 
-        # Call with empty all_completions to force reader fallback
         result = _collect_filtered_completions(
-            all_completions=[],
+            metadata_dir=tmp_path / "metadata",
             log_path=log_file,
             cutoff_time=None,
             log_reader=reader,
@@ -1684,6 +1685,55 @@ Finished job 1.
 
         assert len(result) == 1
         assert result[0].rule == "test"
+
+    LOG = """[Mon Dec 16 10:00:00 2024]
+rule align:
+    jobid: 1
+    threads: 4
+[Mon Dec 16 10:01:00 2024]
+Finished jobid: 1 (Rule: align)
+1 of 2 steps (50%) done
+"""
+
+    def _workflow(self, tmp_path: Path, log_text: str) -> Path:
+        """Create a workflow with one log and one metadata file newer than the log."""
+        log_dir = tmp_path / ".snakemake" / "log"
+        log_dir.mkdir(parents=True)
+        (log_dir / "2024-12-16T100000.snakemake.log").write_text(log_text)
+        metadata_dir = tmp_path / ".snakemake" / "metadata"
+        metadata_dir.mkdir()
+        now = time.time()
+        (metadata_dir / "output").write_text(
+            json.dumps({"rule": "from_metadata", "starttime": now + 5, "endtime": now + 10})
+        )
+        return tmp_path
+
+    @pytest.mark.parametrize("use_reader", [True, False])
+    def test_metadata_not_scanned_when_log_lists_completions(
+        self, tmp_path: Path, use_reader: bool
+    ) -> None:
+        """A poll must not read the metadata directory, which can hold 100,000s of files."""
+        workflow_dir = self._workflow(tmp_path, self.LOG)
+        reader = IncrementalLogReader(tmp_path / "placeholder") if use_reader else None
+        with patch("snakesee.parser.core.parse_metadata_files") as scan:
+            progress = parse_workflow_state(workflow_dir, log_reader=reader)
+        scan.assert_not_called()
+        (job,) = progress.recent_completions
+        assert (job.rule, job.job_id, job.threads, job.duration) == ("align", "1", 4, 60.0)
+
+    def test_metadata_not_scanned_before_first_completion(self, tmp_path: Path) -> None:
+        """A run without completed jobs has nothing to look up in the metadata."""
+        workflow_dir = self._workflow(tmp_path, "0 of 2 steps (0%) done\n")
+        with patch("snakesee.parser.core.parse_metadata_files") as scan:
+            progress = parse_workflow_state(workflow_dir)
+        scan.assert_not_called()
+        assert not progress.recent_completions
+
+    def test_falls_back_to_metadata_when_log_omits_jobs(self, tmp_path: Path) -> None:
+        """Metadata is used when the log counts completed jobs without listing them."""
+        workflow_dir = self._workflow(tmp_path, "1 of 2 steps (50%) done\n")
+        progress = parse_workflow_state(workflow_dir)
+        assert [job.rule for job in progress.recent_completions] == ["from_metadata"]
 
 
 class TestParserEdgeCasesUnit:
