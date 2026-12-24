@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Any
 
 from snakesee.models import JobInfo
 from snakesee.utils import iterate_metadata_files
@@ -29,6 +31,31 @@ if TYPE_CHECKING:
     from snakesee.types import ProgressCallback
 
 logger = logging.getLogger(__name__)
+
+# How the recorded code starts for rules that have no shell command but, unlike
+# ``run:`` rules, are not executed in a child Snakemake process.
+_SCRIPT_DIRECTIVE = re.compile(r"\s*(script|notebook|wrapper|template_engine|cwl)\s*:")
+
+
+def _has_reliable_start(data: dict[str, Any]) -> bool:
+    """Whether the start time in a metadata file belongs to the run that ended.
+
+    Snakemake executes ``run:`` rules in a child process, which removes the marker
+    file that the parent reads the start time from. The parent then keeps the start
+    time of the output's previous run, so the duration can span months, or (in newer
+    versions) uses the end time, so the duration is zero.
+    See https://github.com/snakemake/snakemake/issues/517.
+
+    Args:
+        data: Parsed contents of a metadata file.
+
+    Returns:
+        False for ``run:`` rules, True otherwise.
+    """
+    code = data.get("code")
+    if "shellcmd" not in data or data["shellcmd"] is not None or not isinstance(code, str):
+        return True
+    return _SCRIPT_DIRECTIVE.match(code) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +143,7 @@ def parse_metadata_files(
 
             yield JobInfo(
                 rule=rule,
-                start_time=starttime,
+                start_time=starttime if _has_reliable_start(data) else None,
                 end_time=endtime,
                 wildcards=wildcards,
                 input_size=calculate_metadata_input_size(data.get("input")),
@@ -146,7 +173,7 @@ def parse_metadata_files_full(
             continue
 
         # Extract timing data
-        starttime = data.get("starttime")
+        starttime = data.get("starttime") if _has_reliable_start(data) else None
         endtime = data.get("endtime")
 
         # Extract wildcards if present

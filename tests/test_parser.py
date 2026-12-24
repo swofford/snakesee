@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from hypothesis import HealthCheck
 from hypothesis import given
 from hypothesis import settings
@@ -16,6 +17,7 @@ from snakesee.parser import collect_wildcard_timing_stats
 from snakesee.parser import is_workflow_running
 from snakesee.parser import parse_failed_jobs_from_log
 from snakesee.parser import parse_metadata_files
+from snakesee.parser import parse_metadata_files_full
 from snakesee.parser import parse_progress_from_log
 from snakesee.parser import parse_running_jobs_from_log
 from snakesee.parser import parse_workflow_state
@@ -169,6 +171,42 @@ class TestParseMetadataFiles:
 
         jobs = list(parse_metadata_files(snakemake_dir / "metadata"))
         assert jobs == []
+
+
+class TestRunRuleStartTimes:
+    """Snakemake records a stale start time for rules with a run: directive."""
+
+    @pytest.mark.parametrize(
+        ("shellcmd", "code", "expected"),
+        [
+            ("sleep 2", "sleep {params}", 100.0),
+            (None, '    script: "plot.py"\n', 100.0),
+            (None, '    notebook: "plot.ipynb"\n', 100.0),
+            (None, "    time.sleep(2)\n", None),
+        ],
+    )
+    def test_only_run_rules_lose_their_duration(
+        self, tmp_path: Path, shellcmd: str | None, code: str, expected: float | None
+    ) -> None:
+        """A run: job keeps its completion time but has no duration."""
+        (tmp_path / "output").write_text(
+            json.dumps(
+                {
+                    "rule": "align",
+                    "starttime": 1000.0,
+                    "endtime": 1100.0,
+                    "shellcmd": shellcmd,
+                    "code": code,
+                }
+            )
+        )
+
+        (job,) = parse_metadata_files(tmp_path)
+        assert job.end_time == 1100.0
+        assert job.duration == expected
+        (record,) = parse_metadata_files_full(tmp_path)
+        assert record.duration == expected
+        assert ("align" in collect_rule_timing_stats(tmp_path)) is (expected is not None)
 
 
 class TestIsWorkflowRunning:

@@ -13,6 +13,7 @@ import itertools
 import logging
 import math
 import time
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
@@ -425,6 +426,8 @@ class WorkflowDataSource:
 
                 self._estimator.load_from_backend(backend, progress_callback=metadata_cb)
 
+            timed_rules = set(self._estimator.rule_stats)
+
             # Load historical timing from events file (complements metadata)
             events_file = get_event_file_path(self.workflow_dir)
             if events_file.exists():
@@ -440,6 +443,7 @@ class WorkflowDataSource:
                     progress_callback=lambda current, _total: progress.update(
                         task, completed=current
                     ),
+                    timed_rules=timed_rules,
                 )
 
             # Parse current rules (fast, no progress needed)
@@ -449,14 +453,18 @@ class WorkflowDataSource:
         self,
         log_paths: list[Path] | None = None,
         progress_callback: "ProgressCallback | None" = None,
+        timed_rules: "Collection[str]" = (),
     ) -> None:
         """Initialize thread stats from all log files (metadata doesn't have threads).
 
         Populates the centralized RuleRegistry with thread-specific timing data.
+        Snakemake doesn't log a thread count for single-threaded jobs; those are
+        recorded only for rules that have no timings from another source.
 
         Args:
             log_paths: Optional list of log paths to process (avoids re-discovering).
             progress_callback: Optional callback(current, total) for progress reporting.
+            timed_rules: Rules that already have timings from metadata or a profile.
         """
         from snakesee.parser import parse_completed_jobs_from_log
 
@@ -473,7 +481,9 @@ class WorkflowDataSource:
                 progress_callback(i + 1, total)
 
             for job in parse_completed_jobs_from_log(log_path):
-                if job.threads is None or job.duration is None:
+                if job.duration is None:
+                    continue
+                if job.threads is None and job.rule in timed_rules:
                     continue
                 # Record to centralized RuleRegistry (includes thread info)
                 self._workflow_state.rules.record_completion(
