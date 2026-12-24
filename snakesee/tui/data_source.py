@@ -1449,6 +1449,14 @@ class WorkflowDataSource:
         return jobs
 
     # ---------------------------------------------------- pending / stats
+    @property
+    def pending_counts_exact(self) -> bool:
+        """Whether per-rule pending counts come from Snakemake's own Job stats table.
+
+        When False, the counts are inferred from the mix of completed rules.
+        """
+        return self._estimator is not None and bool(self._estimator.expected_job_counts)
+
     def get_inferred_pending_rules(self, progress: WorkflowProgress) -> dict[str, int] | None:
         """Get inferred pending rules from completions and historical data."""
         if not self._estimator:

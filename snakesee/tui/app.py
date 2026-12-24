@@ -99,6 +99,17 @@ _RULE_COLUMN_BY_TABLE: dict[str, int] = {
 }
 
 
+# Title shown on the top border of each table, keyed by widget id.
+_TABLE_TITLES: dict[str, str] = {
+    "running": "Running",
+    "completions": "Recent Completions",
+    "pending": "Pending",
+    "failed": "Failed",
+    "incomplete": "Incomplete",
+    "stats": "Rule Statistics",
+}
+
+
 class SnakeseeApp(App[None]):
     """Textual application for monitoring Snakemake workflows."""
 
@@ -549,13 +560,15 @@ class SnakeseeApp(App[None]):
 
     def on_mount(self) -> None:
         """Configure tables, populate panels, and start the refresh timer."""
+        for table_id, title in _TABLE_TITLES.items():
+            self.query_one(f"#{table_id}", DataTable).border_title = title
         running = self.query_one("#running", DataTable)
         running.add_columns("#", "Rule", "Thr", "Started", "Elapsed", "Progress", "ETA")
         running.cursor_type = "row"
         completions = self.query_one("#completions", DataTable)
         completions.add_columns("#", "Rule", "Thr", "Duration", "Completed")
         completions.cursor_type = "row"
-        self.query_one("#pending", DataTable).add_columns("Rule", "Est. Count")
+        self.query_one("#pending", DataTable).add_columns("Rule", "Count")
         self.query_one("#failed", DataTable).add_columns("#", "Rule", "Job ID")
         self.query_one("#incomplete", DataTable).add_columns("Output File")
         self.query_one("#stats", DataTable).add_columns("Rule", "Thr", "Count", "Avg", "Std Dev")
@@ -686,6 +699,8 @@ class SnakeseeApp(App[None]):
         """Populate the pending-jobs table using inferred per-rule pending counts."""
         table = self.query_one("#pending", DataTable)
         table.clear()
+        title = _TABLE_TITLES["pending"]
+        table.border_title = title if self._data.pending_counts_exact else f"{title} (estimated)"
         pending_rules = self._data.get_inferred_pending_rules(progress)
         if not pending_rules:
             return

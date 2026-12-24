@@ -288,6 +288,29 @@ class TestJobRegistryEvents:
         assert job.start_time == 1000.0
         assert job.threads == 4
 
+    def test_rule_name_filled_in_when_started_precedes_submitted(self) -> None:
+        """A job first seen without a rule name takes the name from a later event."""
+        from snakesee.events import EventType
+        from snakesee.events import SnakeseeEvent
+
+        registry = JobRegistry()
+        registry.apply_event(
+            SnakeseeEvent(event_type=EventType.JOB_STARTED, timestamp=1000.0, job_id=1)
+        )
+        for event_type, timestamp in (
+            (EventType.JOB_SUBMITTED, 1000.1),
+            (EventType.JOB_FINISHED, 1100.0),
+        ):
+            registry.apply_event(
+                SnakeseeEvent(
+                    event_type=event_type, timestamp=timestamp, job_id=1, rule_name="align"
+                )
+            )
+
+        assert [job.rule for job in registry.completed()] == ["align"]
+        assert [job.job_id for job in registry.by_rule("align")] == ["1"]
+        assert registry.by_rule("unknown") == []
+
     def test_apply_event_completed(self) -> None:
         """Test applying a job completed event."""
         from snakesee.events import EventType

@@ -19,11 +19,13 @@ Screen {
 }
 
 #left, #right {
-    height: 100%;
+    height: 1fr;
 }
 
 DataTable {
     height: 1fr;
+    border-top: solid $primary;
+    border-title-style: bold;
 }
 
 SnakeseeApp.-minimal #body { display: none; }

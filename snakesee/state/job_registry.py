@@ -489,6 +489,14 @@ class JobRegistry:
                 if event.threads:
                     job.threads = event.threads
 
+            # JOB_STARTED carries no rule name and can arrive before JOB_SUBMITTED,
+            # so a job may have been created as "unknown". Fill in the real rule once
+            # known, or its completion is never matched to the rule's pending count.
+            if event.rule_name and job.rule == "unknown":
+                self._by_rule[job.rule].discard(job.key)
+                job.rule = event.rule_name
+                self._by_rule.setdefault(job.rule, set()).add(job.key)
+
             # Carry remote-executor enrichment onto the job whenever present, so
             # the external id / links / queue timing survive across event types.
             self._apply_remote_fields(job, event)
