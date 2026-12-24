@@ -85,7 +85,10 @@ class TimeEstimator:
         self.config = config if config is not None else DEFAULT_CONFIG
 
         # Centralized registry - create internal one if not provided
-        self._rule_registry: RuleRegistry = rule_registry or RuleRegistry(config=self.config)
+        # Compare with None: an empty registry is falsy, and must still be shared
+        self._rule_registry: RuleRegistry = (
+            rule_registry if rule_registry is not None else RuleRegistry(config=self.config)
+        )
 
         # Cache for global_mean_duration (invalidated when sample count or rule count changes)
         self._global_mean_cache: float | None = None

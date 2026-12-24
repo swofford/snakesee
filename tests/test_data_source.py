@@ -1,9 +1,11 @@
 """Tests for the WorkflowDataSource extraction from WorkflowMonitorTUI."""
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
 from snakesee.constants import DEFAULT_REFRESH_RATE
+from snakesee.estimator import TimeEstimator
 from snakesee.tui.data_source import WorkflowDataSource
 from snakesee.tui.data_source import _parse_log_start_time
 
@@ -301,6 +303,61 @@ class TestInitEstimatorProgressMode:
         with patch("rich.progress.Progress") as mock_progress:
             ds.init_estimator(show_progress=True)
         mock_progress.assert_called_once()
+
+
+class TestTimingsFromLogs:
+    """Run times in Snakemake's logs must reach the estimator."""
+
+    LOG = """[Mon Dec 15 22:00:00 2025]
+rule align:
+    output: a.bam
+    jobid: 1
+    threads: 8
+[Mon Dec 15 22:10:00 2025]
+Finished jobid: 1 (Rule: align)
+[Mon Dec 15 22:10:00 2025]
+rule report:
+    output: a.txt
+    jobid: 2
+[Mon Dec 15 22:11:00 2025]
+Finished jobid: 2 (Rule: report)
+"""
+
+    def _load(self, tmp_path: Path, metadata: dict[str, object] | None = None) -> TimeEstimator:
+        """Load an estimator from a workflow with one log and optional metadata."""
+        log_dir = tmp_path / ".snakemake" / "log"
+        log_dir.mkdir(parents=True)
+        (log_dir / "2025-12-15T220000.snakemake.log").write_text(self.LOG)
+        if metadata is not None:
+            metadata_dir = tmp_path / ".snakemake" / "metadata"
+            metadata_dir.mkdir()
+            (metadata_dir / "output").write_text(json.dumps(metadata))
+        ds = WorkflowDataSource(workflow_dir=tmp_path, use_estimation=True)
+        ds.init_estimator(show_progress=False)
+        assert ds._estimator is not None
+        return ds._estimator
+
+    def test_log_timings_used_without_metadata(self, tmp_path: Path) -> None:
+        """Both multi- and single-threaded jobs are timed from the log."""
+        estimator = self._load(tmp_path)
+        assert estimator.get_estimate_for_job("align", threads=8)[0] == 600.0
+        assert estimator.rule_stats["report"].durations == [60.0]
+
+    def test_log_replaces_stale_run_rule_metadata(self, tmp_path: Path) -> None:
+        """A run: rule's months-long metadata duration gives way to the log's."""
+        estimator = self._load(
+            tmp_path,
+            {"rule": "report", "starttime": 0.0, "endtime": 1e7, "shellcmd": None, "code": "x()"},
+        )
+        assert estimator.rule_stats["report"].durations == [60.0]
+
+    def test_single_threaded_jobs_not_counted_twice(self, tmp_path: Path) -> None:
+        """A rule with usable metadata isn't also timed from the log."""
+        estimator = self._load(
+            tmp_path,
+            {"rule": "report", "starttime": 0.0, "endtime": 61.0, "shellcmd": "x", "code": "x"},
+        )
+        assert estimator.rule_stats["report"].durations == [61.0]
 
 
 class TestTotalJobsInference:
