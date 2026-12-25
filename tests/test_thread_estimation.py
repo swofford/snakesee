@@ -243,6 +243,93 @@ class TestThreadSecondsEstimation:
         assert estimate.inferred_cores == 1.0
 
 
+class TestEstimateBeforeFirstCompletion:
+    """Tests for the overall estimate while the first jobs are still running."""
+
+    def _estimator(self, cores: int = 11) -> TimeEstimator:
+        """Estimator with long 8-thread jobs among many short ones, as in a real history."""
+        registry = RuleRegistry()
+        for i in range(200):
+            registry.record_completion("blast", 2.0, 1000.0 + i, threads=1)
+        for i in range(4):
+            registry.record_completion("align", 1000.0, 1000.0 + i, threads=8)
+        estimator = TimeEstimator(rule_registry=registry)
+        estimator.set_provided_cores(cores)
+        return estimator
+
+    def _progress(self, total_jobs: int, rule: str = "align") -> WorkflowProgress:
+        return WorkflowProgress(
+            workflow_dir=Path(tempfile.gettempdir()),
+            status=WorkflowStatus.RUNNING,
+            total_jobs=total_jobs,
+            completed_jobs=0,
+            running_jobs=[JobInfo(rule=rule, job_id="1", threads=8)],
+        )
+
+    def test_uses_rule_history(self) -> None:
+        """Pending jobs get their own rule's duration, not the average of all rules."""
+        estimator = self._estimator()
+        estimator.expected_job_counts = {"align": 4}
+        estimate = estimator.estimate_remaining(self._progress(4), [500.0])
+        assert estimate.method == "weighted"
+        # 8-thread jobs run one at a time on 11 cores: 500 + 3 * 1000
+        assert estimate.seconds_remaining == pytest.approx(3500.0)
+
+    def test_wide_jobs_run_side_by_side_when_they_fit(self) -> None:
+        """Two 8-thread jobs fit on 16 cores."""
+        estimator = self._estimator(cores=16)
+        estimator.expected_job_counts = {"align": 5}
+        estimate = estimator.estimate_remaining(self._progress(5), [1000.0])
+        assert estimate.seconds_remaining == pytest.approx(2500.0)
+
+    def test_threads_are_capped_at_cores(self) -> None:
+        """Snakemake scales an 8-thread job down on 4 cores; it doesn't take twice as long."""
+        estimator = self._estimator(cores=4)
+        estimator.expected_job_counts = {"align": 3}
+        estimate = estimator.estimate_remaining(self._progress(3), [1000.0])
+        assert estimate.seconds_remaining == pytest.approx(3000.0)
+
+    def test_small_jobs_fill_free_cores(self) -> None:
+        """Single-threaded jobs run beside a wide job without adding to the total."""
+        estimator = self._estimator()
+        estimator.expected_job_counts = {"align": 2, "blast": 100}
+        estimate = estimator.estimate_remaining(self._progress(102), [1000.0])
+        assert estimate.seconds_remaining == pytest.approx(2000.0)
+
+    def test_running_job_without_history(self) -> None:
+        """A running job's own progress counts even if its rule has never finished."""
+        estimator = self._estimator()
+        estimator.expected_job_counts = {"align_resume": 1, "align": 1}
+        estimate = estimator.estimate_remaining(self._progress(2, rule="align_resume"), [40000.0])
+        assert estimate.seconds_remaining == pytest.approx(41000.0)
+
+    def test_no_history_is_at_least_longest_running_job(self) -> None:
+        """Without any usable history, the total still covers the running job."""
+        estimator = self._estimator()
+        estimator.expected_job_counts = {"new_rule": 2}
+        estimate = estimator.estimate_remaining(self._progress(2, rule="new_rule"), [40000.0])
+        assert estimate.method == "bootstrap"
+        assert estimate.seconds_remaining == 40000.0
+        assert estimate.lower_bound <= 40000.0 <= estimate.upper_bound
+
+    def test_unknown_pending_rules_use_overall_average(self) -> None:
+        """If the pending jobs' rules aren't known, their history can't be used."""
+        estimate = self._estimator().estimate_remaining(self._progress(4))
+        assert estimate.method == "bootstrap"
+
+    def test_single_long_job_is_a_lower_limit(self) -> None:
+        """One long single-threaded job can't be spread over the cores."""
+        estimator = self._estimator()
+        progress = WorkflowProgress(
+            workflow_dir=Path(tempfile.gettempdir()),
+            status=WorkflowStatus.RUNNING,
+            total_jobs=2,
+            completed_jobs=1,
+            running_jobs=[JobInfo(rule="report", job_id="1", threads=1)],
+        )
+        assert estimator.estimate_remaining(progress, [900.0]).seconds_remaining == 900.0
+
+
 class TestParseCoresFromLog:
     """Tests for parse_cores_from_log function."""
 

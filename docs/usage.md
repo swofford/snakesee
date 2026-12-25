@@ -144,7 +144,7 @@ snakesee estimates remaining workflow time using historical data from `.snakemak
 
 - **weighted**: Uses per-rule timing with exponential weighting (favors recent runs)
 - **simple**: Linear extrapolation based on average time per job
-- **bootstrap**: Initial estimate when no jobs have completed
+- **bootstrap**: Initial estimate when no jobs have completed and the remaining rules have no history
 
 ### Weighting Strategies
 

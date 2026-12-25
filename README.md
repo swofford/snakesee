@@ -115,14 +115,14 @@ snakesee predicts remaining workflow time using historical execution data from `
 |--------|-----------|------------|
 | **Weighted** | Historical data available | High (0.5-0.9) |
 | **Simple** | No historical data, some jobs completed | Medium (0.3-0.7) |
-| **Bootstrap** | No jobs completed yet | Low (0.05) |
+| **Bootstrap** | No jobs completed yet, and no history for the remaining rules | Low (0.05) |
 
 ### How It Works
 
 1. **Per-rule timing**: Historical execution times are tracked for each rule (e.g., `align`, `sort`, `index`)
 2. **Recency weighting**: Recent runs are weighted more heavily using exponential decay
 3. **Pending rule inference**: Assumes remaining jobs follow the same rule distribution as completed jobs
-4. **Parallelism adjustment**: Estimates concurrent job execution from historical completion rates
+4. **Parallelism adjustment**: Divides the remaining work by the available cores, allowing for jobs that need too many threads to run side by side
 
 ### ETA Display Formats
 

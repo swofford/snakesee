@@ -55,6 +55,23 @@ Measured on a workflow with about 550,000 metadata files, viewing a finished run
 **Rule for future changes:** nothing that runs on every refresh should list or read
 `.snakemake/metadata/`.
 
+## Overall ETA (2026-12-25)
+
+Until the first job finished, upstream gave every remaining job the average duration of all jobs
+ever run. With a history of many short jobs, a workflow with days of work left could show an
+ETA of seconds.
+
+- **Each rule's own history is used from the start.** The overall average is only for rules
+  without history.
+- **Running jobs count with the time left shown in the Running table**, including progress
+  reported by a tool's plugin. The overall ETA is never shorter than the longest running job.
+- **Jobs that can't run side by side are added up.** Two 8-thread jobs don't fit on 11 cores,
+  but dividing the work by the number of cores assumed that they could overlap. Limits from
+  Snakemake resources, such as `mem_mb`, are not considered.
+- **A job's progress no longer disappears for one refresh** when its start event arrives.
+
+`snakesee status` still makes a simpler estimate, without job counts or tool progress.
+
 ## Time estimates based on real job durations (2026-12-24)
 
 - **Timings from logs and live jobs now reach the estimates.** The estimator discarded the

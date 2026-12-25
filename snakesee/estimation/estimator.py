@@ -7,6 +7,9 @@ could delegate these calculations to shared helpers in VarianceCalculator.
 """
 
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from dataclasses import replace
 from itertools import chain
 from pathlib import Path
 from statistics import mean
@@ -33,6 +36,16 @@ if TYPE_CHECKING:
 
 # Backward compatibility alias
 _levenshtein_distance = levenshtein_distance
+
+
+@dataclass(frozen=True)
+class _Work:
+    """Remaining jobs that share a duration estimate and thread count."""
+
+    count: int
+    duration: float  # wall-clock seconds per job
+    variance: float  # of the duration, in seconds²
+    threads: float
 
 
 class TimeEstimator:
@@ -550,6 +563,7 @@ class TimeEstimator:
     def estimate_remaining(
         self,
         progress: WorkflowProgress,
+        running_remaining: Sequence[float | None] | None = None,
     ) -> TimeEstimate:
         """
         Estimate remaining time for a workflow.
@@ -557,9 +571,13 @@ class TimeEstimator:
         Uses one of several estimation strategies depending on available data:
         1. "weighted" - Uses per-rule historical timing with exponential weighting
         2. "simple" - Falls back to average time per completed step
+        3. "bootstrap" - Nothing has completed and no remaining rule has history
 
         Args:
             progress: Current workflow progress state.
+            running_remaining: Seconds left for each job in ``progress.running_jobs``, in
+                the same order, for example from the progress its tool reports. Jobs
+                without a value (None) are estimated from history.
 
         Returns:
             TimeEstimate with expected time, confidence bounds, and method.
@@ -595,20 +613,43 @@ class TimeEstimator:
                 method="complete",
             )
 
-        # Handle edge case: nothing completed yet
         if progress.completed_jobs == 0:
-            return self._estimate_no_progress(progress)
+            use_history = self._has_history_for_remaining(progress)
+        else:
+            use_history = bool(self.rule_stats)
 
-        # Try weighted estimation with historical data
-        if self.rule_stats:
-            return self._estimate_weighted(progress)
+        if use_history:
+            return self._estimate_weighted(progress, running_remaining)
+        if progress.completed_jobs == 0:
+            estimate = self._estimate_no_progress(progress)
+        else:
+            estimate = self._estimate_simple(progress)
 
-        # Fall back to simple estimation
-        return self._estimate_simple(progress)
+        # The workflow can't finish before its longest running job does
+        longest = max((r for r in running_remaining or () if r is not None), default=0.0)
+        if estimate.seconds_remaining < longest:
+            estimate = replace(
+                estimate,
+                seconds_remaining=longest,
+                lower_bound=longest * self.config.bootstrap_lower_multiplier,
+                upper_bound=longest * self.config.bootstrap_upper_multiplier,
+            )
+        return estimate
+
+    def _has_history_for_remaining(self, progress: WorkflowProgress) -> bool:
+        """Whether the remaining jobs' rules are known and any of them has timings."""
+        rules = {job.rule for job in progress.running_jobs}
+        if self.expected_job_counts:
+            rules.update(self.expected_job_counts)
+        elif len(progress.pending_jobs_list) >= progress.pending_jobs:
+            rules.update(job.rule for job in progress.pending_jobs_list)
+        else:
+            return False
+        return not rules.isdisjoint(self.rule_stats)
 
     def _estimate_no_progress(self, progress: WorkflowProgress) -> TimeEstimate:
         """
-        Estimate when no jobs have completed yet.
+        Estimate when no jobs have completed yet and there is no usable history.
 
         Uses thread-seconds / inferred-cores model for parallelism adjustment.
 
@@ -790,9 +831,48 @@ class TimeEstimator:
 
         return sample_confidence, avg_recency, avg_consistency, data_coverage
 
+    def _wall_clock(self, work: list[_Work], cores: float) -> tuple[float, float]:
+        """Convert remaining work to wall-clock time on a number of cores.
+
+        Returns the largest of several times that the schedule can't beat:
+
+        - total thread-seconds divided by cores;
+        - for each thread count, the jobs that need at least that many threads, given how
+          many of them fit side by side (two 8-thread jobs can't share 11 cores);
+        - the longest single job.
+
+        Args:
+            work: Remaining work.
+            cores: Number of cores available.
+
+        Returns:
+            Tuple of (seconds, variance).
+        """
+        # Snakemake scales down jobs that ask for more threads than there are cores
+        threads = [min(w.threads, cores) for w in work]
+        candidates = [
+            (
+                sum(w.count * w.duration * t for w, t in zip(work, threads, strict=True)) / cores,
+                sum(w.count * w.variance * t * t for w, t in zip(work, threads, strict=True))
+                / cores**2,
+            )
+        ]
+        for width in {t for t in threads if t > 0}:
+            wide = [w for w, t in zip(work, threads, strict=True) if t >= width]
+            slots = math.floor(cores / width)
+            candidates.append(
+                (
+                    sum(w.count * w.duration for w in wide) / slots,
+                    sum(w.count * w.variance for w in wide) / slots**2,
+                )
+            )
+        candidates.extend((w.duration, w.variance) for w in work)
+        return max(candidates)
+
     def _estimate_weighted(
         self,
         progress: WorkflowProgress,
+        running_remaining: Sequence[float | None] | None = None,
     ) -> TimeEstimate:
         """Weighted estimation using per-rule historical timing.
 
@@ -821,8 +901,9 @@ class TimeEstimator:
 
         3. **Thread-Aware Core Estimation**: Rather than using a naive sqrt(parallelism)
            formula, we compute total thread-seconds for remaining work and divide by
-           the inferred number of available cores. Cores are estimated from the peak
-           observed sum of running job threads (approximating snakemake's -j value).
+           the number of available cores, allowing for jobs that need too many threads
+           to run side by side (see ``_wall_clock``). Cores come from the log, or else
+           from the peak observed sum of running job threads.
 
         4. **Confidence Scoring**: Confidence is a weighted combination of:
            - Sample size (more historical data = more confidence)
@@ -832,6 +913,7 @@ class TimeEstimator:
 
         Args:
             progress: Current workflow progress.
+            running_remaining: Known seconds left for each running job, if any.
 
         Returns:
             TimeEstimate using weighted historical data.
@@ -866,9 +948,8 @@ class TimeEstimator:
             rule_completed, pending, self.current_rules, running_by_rule
         )
 
-        # Calculate expected remaining thread-seconds and variance
-        total_thread_seconds = 0.0
-        total_variance = 0.0
+        # Collect the expected remaining work
+        work: list[_Work] = []
         global_mean = self.global_mean_duration()
 
         # Use wildcard-conditioned estimates for pending jobs if we have a COMPLETE job list
@@ -885,10 +966,7 @@ class TimeEstimator:
                     input_size=job.input_size,
                     threads=job.threads,
                 )
-                t = self._job_threads(job)
-                total_thread_seconds += expected * t
-                # Variance in seconds² → thread-seconds²: Var(t·T) = T²·Var(t)
-                total_variance += variance * t * t
+                work.append(_Work(1, expected, variance, self._job_threads(job)))
         else:
             # Fall back to rule-count-based estimation
             for rule, count in pending_rules.items():
@@ -906,11 +984,16 @@ class TimeEstimator:
                     rule_var = (global_mean * self.config.variance.global_fallback) ** 2
 
                 threads = self._rule_registry.typical_threads(rule)
-                total_thread_seconds += count * rule_mean * threads
-                total_variance += count * rule_var * threads * threads
+                work.append(_Work(count, rule_mean, rule_var, threads))
 
-        # Add time for running jobs - use wildcard-specific estimates when available
-        for job in progress.running_jobs:
+        # Add time for running jobs - use their own progress, then wildcard-specific estimates
+        known = running_remaining or [None] * len(progress.running_jobs)
+        for job, job_remaining in zip(progress.running_jobs, known, strict=True):
+            if job_remaining is not None:
+                variance = (job_remaining * self.config.variance.rule_fallback) ** 2
+                work.append(_Work(1, job_remaining, variance, self._job_threads(job)))
+                continue
+
             # Use get_estimate_for_job which handles wildcard conditioning
             expected, variance = self.get_estimate_for_job(
                 rule=job.rule,
@@ -921,18 +1004,15 @@ class TimeEstimator:
 
             # Use actual elapsed time if available
             elapsed = job.elapsed or 0.0
-            remaining = max(0, expected - elapsed)
-            t = self._job_threads(job)
-            total_thread_seconds += remaining * t
-            total_variance += variance * t * t
+            remaining = max(0.0, expected - elapsed)
+            work.append(_Work(1, remaining, variance, self._job_threads(job)))
 
-        # Convert thread-seconds to wall-clock time using inferred cores
         cores = self.estimated_cores
-        effective_time = total_thread_seconds / cores
+        effective_time, total_variance = self._wall_clock(work, cores)
 
-        # Calculate confidence bounds (variance scales with cores^2)
+        # Calculate confidence bounds
         fallback_std = effective_time * self.config.variance.rule_fallback
-        std_dev = (math.sqrt(total_variance) / cores) if total_variance > 0 else fallback_std
+        std_dev = math.sqrt(total_variance) if total_variance > 0 else fallback_std
         lower = max(0, effective_time - 2 * std_dev)
         upper = effective_time + 2 * std_dev
 

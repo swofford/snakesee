@@ -65,6 +65,54 @@ class TestWorkflowDataSourcePolling:
         progress_2, _ = ds.poll_state()
         assert progress_1.workflow_dir == progress_2.workflow_dir
 
+    def test_overall_estimate_uses_job_progress(self, snakemake_dir: Path, tmp_path: Path) -> None:
+        """The overall ETA includes the time left that a running job's tool reports."""
+        from snakesee.models import JobInfo
+        from snakesee.plugins.base import ToolProgress
+        from snakesee.state.clock import FrozenClock
+        from snakesee.state.clock import reset_clock
+        from snakesee.state.clock import set_clock
+
+        ds = WorkflowDataSource(workflow_dir=tmp_path)
+        job = JobInfo(rule="align", job_id="1", start_time=1000.0, threads=8)
+        progress = make_workflow_progress(total_jobs=1, completed_jobs=0, running_jobs=[job])
+        tool_progress = ToolProgress(items_processed=10, items_total=100)
+
+        set_clock(FrozenClock(2000.0))
+        try:
+            with (
+                patch.object(ds, "read_new_events", return_value=[]),
+                patch.object(ds, "get_tool_progress", return_value=tool_progress),
+                patch("snakesee.tui.data_source.parse_workflow_state", return_value=progress),
+            ):
+                _, estimate = ds.poll_state()
+        finally:
+            reset_clock()
+
+        # 10% done after 1000 s
+        assert estimate is not None
+        assert round(estimate.seconds_remaining) == 9000
+
+
+class TestStartEventsKeepLogFile:
+    """A running job's log, which its tool progress is read from, survives its events."""
+
+    def test_log_file_kept(self, snakemake_dir: Path, tmp_path: Path) -> None:
+        """Started and submitted events don't drop the log path parsed from the log."""
+        from snakesee.models import JobInfo
+
+        ds = WorkflowDataSource(workflow_dir=tmp_path)
+        job = JobInfo(rule="align", job_id="1", start_time=1000.0, log_file=Path("align.log"))
+        progress = make_workflow_progress(total_jobs=1, completed_jobs=0, running_jobs=[job])
+        events = [
+            SnakeseeEvent(event_type=EventType.JOB_STARTED, timestamp=1000.0, job_id=1),
+            SnakeseeEvent(
+                event_type=EventType.JOB_SUBMITTED, timestamp=1000.0, job_id=1, rule_name="align"
+            ),
+        ]
+        result = ds.apply_events_to_progress(progress, events)
+        assert [j.log_file for j in result.running_jobs] == [Path("align.log")]
+
 
 class TestWorkflowDataSourceFilterAndCutoff:
     """Tests for the lightweight helper APIs."""
@@ -454,6 +502,7 @@ class TestTotalJobsInference:
         estimator = MagicMock()
         estimator.expected_job_counts = expected_job_counts
         estimator.estimate_remaining.return_value = None
+        estimator.get_estimate_for_job.return_value = (60.0, 0.0)
         return estimator
 
     def test_total_jobs_inferred_from_expected_counts(

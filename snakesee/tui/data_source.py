@@ -670,6 +670,7 @@ class WorkflowDataSource:
                     wildcards=event.wildcards_dict or job.wildcards,
                     input_size=job.input_size,
                     threads=threads,
+                    log_file=job.log_file,
                 )
                 break
 
@@ -740,6 +741,7 @@ class WorkflowDataSource:
                     wildcards=event.wildcards_dict or job.wildcards,
                     input_size=job.input_size,
                     threads=threads or job.threads,
+                    log_file=job.log_file,
                 )
                 break
         else:
@@ -1226,7 +1228,7 @@ class WorkflowDataSource:
         )
 
     def _build_running_job_data(
-        self, jobs: list[JobInfo]
+        self, jobs: Sequence[JobInfo]
     ) -> list[tuple[JobInfo, float | None, float | None, float | None, ToolProgress | None]]:
         """Build sortable data for running jobs."""
         job_data: list[
@@ -1699,7 +1701,12 @@ class WorkflowDataSource:
 
         estimate = None
         if self._estimator is not None and not self.history_pending:
-            estimate = self._estimator.estimate_remaining(progress)
+            # Use the same time left for each running job as the Running table shows
+            running_remaining = [
+                remaining
+                for _, _, remaining, _, _ in self._build_running_job_data(progress.running_jobs)
+            ]
+            estimate = self._estimator.estimate_remaining(progress, running_remaining)
 
         # Periodically clean up stale cache entries
         self.cleanup_tool_progress_cache()
