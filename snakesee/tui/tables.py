@@ -108,18 +108,23 @@ def sort_rows(rows: list[_R], column: int, ascending: bool) -> list[_R]:
 
 
 # Maps a visible stats-table column index to a key extracting the comparable value
-# from a StatsRow. The stats table renders columns Rule / Thr / Count / Avg / Std Dev,
-# but a StatsRow is ``(rule_display, threads, stats)`` — so a positional sort would
-# compare the wrong field for Count (the whole ``RuleTimingStats`` object) and raise
-# IndexError for Avg (no 4th tuple element). Std Dev is intentionally absent: it is not
-# a sortable column (the 1-4 sort bindings cover columns 0-3 only).
+# from a StatsRow. The stats table renders columns Rule / Thr / Count / Min / Max /
+# Avg / Std Dev / Total, but a StatsRow is ``(rule_display, threads, stats)`` — so a
+# positional sort would compare the wrong field for Count (the whole
+# ``RuleTimingStats`` object) and raise IndexError for Min and later (no 4th tuple
+# element). Cost is intentionally absent: it is not a sortable column (the 1-8 sort
+# bindings cover columns 0-7 only).
 _STATS_SORT_KEYS: dict[int, Callable[[StatsRow], Any]] = {
     0: lambda row: row.rule_display.lower(),
     # threads is a display string, so parse it for a numeric sort ("10" after "8",
     # not before "2"); the "-" aggregate row maps to -1 so it sorts first ascending.
     1: lambda row: -1 if row.threads == "-" else int(row.threads),
     2: lambda row: row.stats.count,
-    3: lambda row: row.stats.mean_duration,
+    3: lambda row: row.stats.min_duration,
+    4: lambda row: row.stats.max_duration,
+    5: lambda row: row.stats.mean_duration,
+    6: lambda row: row.stats.std_dev,
+    7: lambda row: sum(row.stats.durations),
 }
 
 
@@ -132,7 +137,8 @@ def sort_stats_rows(rows: list[StatsRow], column: int, ascending: bool) -> list[
 
     Args:
         rows: List of :class:`StatsRow` to sort.
-        column: Zero-based *visible* column index (0=Rule, 1=Thr, 2=Count, 3=Avg).
+        column: Zero-based *visible* column index (0=Rule, 1=Thr, 2=Count,
+            3=Min, 4=Max, 5=Avg, 6=Std Dev, 7=Total).
         ascending: When ``True`` sort smallest-first; otherwise largest-first.
 
     Returns:

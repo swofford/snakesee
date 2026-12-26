@@ -81,6 +81,18 @@ ETA of seconds.
   durations of months, or of zero.
 - **Single-threaded jobs are timed from the logs** when their rule has no usable metadata.
 
+## Rule Statistics panel (2026-12-26)
+
+- **Rule Statistics has its own full-width row** below the other tables, and its own layout in
+  the Tab cycle (full, stats, compact, minimal).
+- **New columns: Min, Max and Total.**
+- **Columns are spread over the width of each table.** Rule names get 24 characters (more for
+  longer names, less if the other columns would not fit), and widening the window adds space
+  between all columns.
+- **Keys 1–8 sort this table.** Key 4 is now Min; Avg has moved to 6.
+- **Tables keep their cursor and scroll position.** Every refresh used to move them to the top.
+- **The progress panel uses only the lines it needs**, which leaves more room for the tables.
+
 ## Table layout and pending counts (2026-12-23)
 
 - **All six tables are visible.** The second row of tables was drawn off screen.

@@ -209,5 +209,7 @@ async def test_stats_cost_column_appears_with_cost(snakemake_dir: Path, tmp_path
             )
             app._populate_stats()
             table = app.query_one("#stats", DataTable)
-            assert len(table.columns) == 6  # Rule, Thr, Count, Avg, Std Dev, Cost
+            # Rule, Thr, Count, Min, Max, Avg, Std Dev, Total, Cost
+            assert len(table.columns) == 9
+            assert [str(cell) for cell in table.get_row_at(0)][-2:] == ["1m 40s", "$0.5000"]
             await pilot.press("q")

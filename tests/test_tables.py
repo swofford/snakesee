@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from snakesee.models import JobInfo
 from snakesee.models import RuleTimingStats
 from snakesee.models import ThreadTimingStats
@@ -123,10 +125,10 @@ class TestStatsRows:
 class TestSortStatsRows:
     """Stats-table sorting maps visible columns to the right StatsRow fields.
 
-    The stats table's visible columns (Rule / Thr / Count / Avg) do not line up
+    The stats table's visible columns (Rule / Thr / Count / Min / …) do not line up
     with the StatsRow tuple shape (rule_display, threads, stats), so a positional
     sort would compare the wrong field (Count → the whole stats object) or raise
-    IndexError (Avg → no 4th tuple element). See the #65 review.
+    IndexError (Min and later → no 4th tuple element). See the #65 review.
     """
 
     def _rows(self) -> list[StatsRow]:
@@ -154,9 +156,28 @@ class TestSortStatsRows:
         assert [r.stats.count for r in rows] == [5, 4, 3, 1]
 
     def test_sort_by_avg_does_not_raise_indexerror(self) -> None:
-        """Column 3 (Avg) previously raised IndexError; now sorts by mean_duration."""
-        rows = sort_stats_rows(self._rows(), column=3, ascending=True)
+        """Avg (now column 5) previously raised IndexError; now sorts by mean_duration."""
+        rows = sort_stats_rows(self._rows(), column=5, ascending=True)
         assert [r.stats.mean_duration for r in rows] == [2.0, 5.0, 10.0, 20.0]
+
+    @pytest.mark.parametrize(
+        ("column", "expected"),
+        [
+            (3, ["wide", "even", "long"]),  # Min
+            (4, ["even", "wide", "long"]),  # Max
+            (6, ["even", "long", "wide"]),  # Std Dev
+            (7, ["wide", "long", "even"]),  # Total
+        ],
+    )
+    def test_sort_by_spread_and_total(self, column: int, expected: list[str]) -> None:
+        """Min, Max, Std Dev and Total each sort by their own value."""
+        durations = {"even": [5.0] * 10, "wide": [1.0, 15.0], "long": [20.0, 22.0]}
+        rows = [
+            StatsRow(rule, "-", RuleTimingStats(rule=rule, durations=values))
+            for rule, values in durations.items()
+        ]
+        rows = sort_stats_rows(rows, column=column, ascending=True)
+        assert [r.rule_display for r in rows] == expected
 
     def test_sort_by_threads(self) -> None:
         """Column 1 (Thr) sorts numerically: "10" comes after "8", not before "2"."""

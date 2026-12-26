@@ -7,7 +7,8 @@ Screen {
 }
 
 #progress {
-    height: 8;
+    height: auto;
+    max-height: 8;
 }
 
 #summary {
@@ -26,7 +27,12 @@ DataTable {
     height: 1fr;
     border-top: solid $primary;
     border-title-style: bold;
+    scrollbar-gutter: stable;
 }
+
+SnakeseeApp.-stats #left,
+SnakeseeApp.-stats #right,
+SnakeseeApp.-stats #summary { display: none; }
 
 SnakeseeApp.-minimal #body { display: none; }
 SnakeseeApp.-minimal #summary { display: none; }

@@ -75,11 +75,12 @@ Log: .snakemake/log/2024-01-15T120000.snakemake.log
 
 | Key | Action |
 |-----|--------|
-| `Tab` | Cycle layout mode (full/compact/minimal) |
+| `Tab` | Cycle layout mode (full/stats/compact/minimal) |
 
 Layout modes:
 
 - **Full**: Header, progress, running jobs, pending jobs, completions, stats, footer
+- **Stats**: Header, progress, rule statistics, footer
 - **Compact**: Header, progress, running jobs, footer
 - **Minimal**: Header, progress, footer
 
@@ -109,7 +110,7 @@ Browse through historical workflow executions:
 | Key | Action |
 |-----|--------|
 | `s` / `S` | Cycle sort table forward/backward |
-| `1-4` | Sort by column (press again to reverse) |
+| `1-8` | Sort by column (press again to reverse) |
 
 ### Modal Navigation (vim-style)
 

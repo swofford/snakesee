@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from typing import ClassVar
 
+from rich.cells import cell_len
+from rich.text import Text
+from textual import events
 from textual.app import App
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.binding import BindingType
 from textual.containers import Container
 from textual.containers import Horizontal
+from textual.coordinate import Coordinate
+from textual.message import Message
 from textual.reactive import reactive
 from textual.timer import Timer
 from textual.widgets import DataTable
@@ -58,6 +66,7 @@ class LayoutMode(Enum):
     """Available TUI layout modes."""
 
     FULL = "full"
+    STATS = "stats"
     COMPACT = "compact"
     MINIMAL = "minimal"
 
@@ -76,7 +85,7 @@ _SORT_MAX_COLS: dict[SortTable, int] = {
     SortTable.RUNNING: 4,
     SortTable.COMPLETIONS: 3,
     SortTable.PENDING: 2,
-    SortTable.STATS: 4,
+    SortTable.STATS: 8,
 }
 
 # Forward cycle order for the `s` / `S` sort-target bindings.
@@ -113,6 +122,119 @@ _TABLE_TITLES: dict[str, str] = {
     "stats": "Rule Statistics",
 }
 
+# Numeric columns of the stats table, which are right-aligned.
+_STATS_NUMERIC_COLUMNS: tuple[str, ...] = (
+    "Thr",
+    "Count",
+    "Min",
+    "Max",
+    "Avg",
+    "Std Dev",
+    "Total",
+)
+
+# Width reserved for rule names in every table that has a Rule column.
+_RULE_WIDTH = 24
+
+# Least widths of columns whose values change length, so that the columns don't shift
+# when, for example, an elapsed time goes from "59s" to "1m 0s".
+_MIN_COLUMN_WIDTHS: dict[str, int] = {
+    "#": 2,
+    "Elapsed": 7,
+    "Progress": 8,
+    "ETA": 8,
+    "Duration": 8,
+    "Min": 7,
+    "Max": 7,
+    "Avg": 7,
+    "Std Dev": 7,
+    "Total": 8,
+}
+
+
+@contextmanager
+def _keep_position(table: DataTable[Any]) -> Iterator[None]:
+    """Keep a table's cursor and scroll position while its rows are replaced.
+
+    ``DataTable.clear()`` moves both to the top, which would undo any scrolling at
+    every refresh. The cursor is set without its watcher, because that would scroll
+    the cursor back into view after the user has scrolled away from it.
+
+    Args:
+        table: The table that is cleared and refilled in the ``with`` block.
+    """
+    cursor = table.cursor_coordinate
+    scroll_x, scroll_y = table.scroll_offset
+    table.set_reactive(DataTable.cursor_coordinate, Coordinate(0, 0))  # type: ignore[arg-type]
+    yield
+    if table.row_count:
+        row = min(cursor.row, table.row_count - 1)
+        column = min(cursor.column, len(table.columns) - 1)
+        position = Coordinate(row, column)
+        table.set_reactive(DataTable.cursor_coordinate, position)  # type: ignore[arg-type]
+    table.scroll_to(scroll_x, scroll_y, animate=False, force=True, immediate=True)
+
+
+class SpacedTable(DataTable[Any]):
+    """A table that spreads its columns over its width."""
+
+    class WidthChanged(Message):
+        """Posted when the columns have to be fitted to a new table width."""
+
+        def __init__(self, table: SpacedTable) -> None:
+            """Initialize the message with the table that was resized."""
+            super().__init__()
+            self.table = table
+
+    _last_width: int = 0
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Report a new width, including the first one after being hidden."""
+        width = self.scrollable_content_region.width
+        if width > 0 and width != self._last_width:
+            self._last_width = width
+            self.post_message(self.WidthChanged(self))
+
+    def fit_columns(self) -> None:
+        """Set the column widths from the table's contents and width.
+
+        Every column is at least as wide as its contents. The Rule column also gets
+        ``_RULE_WIDTH``, as far as the other columns still fit. What is left over is
+        divided evenly over the columns as extra space between them.
+
+        Call this after refilling the table, before it is drawn again: replacing the
+        rows is what makes the table recompute its layout.
+        """
+        columns = list(self.columns.values())
+        if not columns:
+            return
+        widths: list[int] = []
+        for column in columns:
+            label = str(column.label)
+            cells = (cell_len(str(cell)) for cell in self.get_column(column.key))
+            least = _MIN_COLUMN_WIDTHS.get(label, 0)
+            widths.append(max(least, cell_len(label), max(cells, default=0)))
+
+        padding = 2 * self.cell_padding * len(columns)
+        spare = max(0, self.scrollable_content_region.width - padding - sum(widths))
+        rule = _RULE_COLUMN_BY_TABLE.get(self.id or "")
+        if rule is not None:
+            extra = min(spare, max(0, _RULE_WIDTH - widths[rule]))
+            widths[rule] += extra
+            spare -= extra
+
+        # Extra space goes on the side that a column's text is aligned away from. The first
+        # right-aligned column is thereby separated from the left-aligned one before it,
+        # which doesn't need a share of its own.
+        right = [isinstance(c.label, Text) and c.label.justify == "right" for c in columns]
+        targets = [i for i in range(len(columns)) if right[i] or not any(right)]
+        for position, i in enumerate(targets):
+            widths[i] += spare // len(targets) + (position < spare % len(targets))
+
+        for column, width in zip(columns, widths, strict=True):
+            column.auto_width = False
+            column.width = width
+
 
 class SnakeseeApp(App[None]):
     """Textual application for monitoring Snakemake workflows."""
@@ -127,6 +249,10 @@ class SnakeseeApp(App[None]):
         Binding("2", "sort_column(1)", show=False),
         Binding("3", "sort_column(2)", show=False),
         Binding("4", "sort_column(3)", show=False),
+        Binding("5", "sort_column(4)", show=False),
+        Binding("6", "sort_column(5)", show=False),
+        Binding("7", "sort_column(6)", show=False),
+        Binding("8", "sort_column(7)", show=False),
         Binding("question_mark", "show_help", "Help"),
         Binding("f", "easter_pending", show=False),
         Binding("g", "easter_complete", show=False),
@@ -186,10 +312,18 @@ class SnakeseeApp(App[None]):
         self.layout_mode = modes[(idx + 1) % len(modes)]
 
     def watch_layout_mode(self, old: LayoutMode, new: LayoutMode) -> None:
-        """Swap the CSS class on the root when the layout mode changes."""
+        """Swap the CSS class on the root when the layout mode changes.
+
+        The stats layout focuses its only table, so that the arrow and page keys
+        scroll it right away. An open filter Input keeps the focus.
+        """
         for mode in LayoutMode:
             self.remove_class(f"-{mode.value}")
         self.add_class(f"-{new.value}")
+        if LayoutMode.STATS in (old, new) and old != new and not isinstance(self.focused, Input):
+            target = "#stats" if new == LayoutMode.STATS else "#running"
+            # The target can't take the focus until the new layout has made it visible
+            self.call_after_refresh(self.query_one(target, DataTable).focus)
 
     def action_cycle_sort_forward(self) -> None:
         """Cycle the sort target one step forward (None → running → … → stats → None)."""
@@ -216,7 +350,7 @@ class SnakeseeApp(App[None]):
         """Set the sort column for the active sort target, or toggle direction if same column.
 
         Columns are 0-indexed.  Each table enforces its own maximum:
-        running and stats support columns 0-3; completions 0-2; pending 0-1.
+        stats supports columns 0-7; running 0-3; completions 0-2; pending 0-1.
 
         Args:
             col: Zero-based column index to sort by.
@@ -591,13 +725,13 @@ class SnakeseeApp(App[None]):
         yield Static(id="progress")
         with Container(id="body"):
             with Horizontal(id="left"):
-                yield DataTable(id="running")
-                yield DataTable(id="completions")
+                yield SpacedTable(id="running")
+                yield SpacedTable(id="completions")
             with Horizontal(id="right"):
-                yield DataTable(id="pending")
-                yield DataTable(id="failed")
-                yield DataTable(id="incomplete")
-                yield DataTable(id="stats")
+                yield SpacedTable(id="pending")
+                yield SpacedTable(id="failed")
+                yield SpacedTable(id="incomplete")
+            yield SpacedTable(id="stats")
         yield Static(id="summary")
         filter_input = Input(placeholder="filter rules…", id="filter")
         filter_input.can_focus = False
@@ -617,7 +751,9 @@ class SnakeseeApp(App[None]):
         self.query_one("#pending", DataTable).add_columns("Rule", "Count")
         self.query_one("#failed", DataTable).add_columns("#", "Rule", "Job ID")
         self.query_one("#incomplete", DataTable).add_columns("Output File")
-        self.query_one("#stats", DataTable).add_columns("Rule", "Thr", "Count", "Avg", "Std Dev")
+        stats = self.query_one("#stats", DataTable)
+        stats.add_columns("Rule", *(Text(c, justify="right") for c in _STATS_NUMERIC_COLUMNS))
+        stats.cursor_type = "row"
         if self._data.has_history():
             self._data.history_pending = True
             self._start_history_load()
@@ -651,12 +787,36 @@ class SnakeseeApp(App[None]):
         )
         self.query_one("#summary", Static).update(make_summary_footer(progress))
 
-        self._populate_running(progress)
-        self._populate_completions(progress)
-        self._populate_pending(progress)
-        self._populate_failed(progress)
-        self._populate_incomplete(progress)
-        self._populate_stats()
+        for table in self.query(SpacedTable):
+            self._refill_table(table, progress)
+
+    def _refill_table(self, table: SpacedTable, progress: WorkflowProgress) -> None:
+        """Replace a table's rows and fit its columns, keeping its scroll position.
+
+        Args:
+            table: The table to refill.
+            progress: The workflow progress to show.
+        """
+        with _keep_position(table):
+            match table.id:
+                case "running":
+                    self._populate_running(progress)
+                case "completions":
+                    self._populate_completions(progress)
+                case "pending":
+                    self._populate_pending(progress)
+                case "failed":
+                    self._populate_failed(progress)
+                case "incomplete":
+                    self._populate_incomplete(progress)
+                case "stats":
+                    self._populate_stats()
+            table.fit_columns()
+
+    def on_spaced_table_width_changed(self, event: SpacedTable.WidthChanged) -> None:
+        """Fit a table's columns to its new width, without polling for new data."""
+        if self._last_poll is not None:
+            self._refill_table(event.table, self._last_poll[0])
 
     def _update_header(self) -> None:
         """Redraw the header from the latest poll snapshot."""
@@ -790,6 +950,13 @@ class SnakeseeApp(App[None]):
     def _populate_stats(self) -> None:
         """Populate the rule-statistics table from the data source's filtered stats."""
         table = self.query_one("#stats", DataTable)
+        # Per-rule estimated cost: add a Cost column once any cost data exists.
+        # Sourced from the live registry (the stats panel is itself registry-backed,
+        # so this stays consistent with the rest of the stats frame).
+        cost_by_rule = self._data.cost_by_rule()
+        if cost_by_rule and not self._stats_cost_col:
+            table.add_column(Text("Cost", justify="right"), key="cost")
+            self._stats_cost_col = True
         table.clear()
         if not self._data.use_estimation:
             return
@@ -802,23 +969,19 @@ class SnakeseeApp(App[None]):
         if self.sort_table == SortTable.STATS:
             rows = sort_stats_rows(rows, self.sort_column, self.sort_ascending)
 
-        # Per-rule estimated cost: add a Cost column once any cost data exists.
-        # Sourced from the live registry (the stats panel is itself registry-backed,
-        # so this stays consistent with the rest of the stats frame).
-        cost_by_rule = self._data.cost_by_rule()
-        if cost_by_rule and not self._stats_cost_col:
-            table.add_column("Cost", key="cost")
-            self._stats_cost_col = True
-
         for row in rows:
+            stats = row.stats
+            std_dev = stats.std_dev
             cells = [
-                row.rule_display,
                 row.threads,
-                str(row.stats.count),
-                format_duration(row.stats.mean_duration),
-                format_duration(row.stats.std_dev) if row.stats.std_dev > 0 else "-",
+                str(stats.count),
+                format_duration(stats.min_duration),
+                format_duration(stats.max_duration),
+                format_duration(stats.mean_duration),
+                format_duration(std_dev) if std_dev > 0 else "-",
+                format_duration(sum(stats.durations)),
             ]
             if self._stats_cost_col:
-                rule_cost = cost_by_rule.get(row.stats.rule)
+                rule_cost = cost_by_rule.get(stats.rule)
                 cells.append(format_cost(rule_cost) if rule_cost is not None else "-")
-            table.add_row(*cells)
+            table.add_row(row.rule_display, *(Text(cell, justify="right") for cell in cells))

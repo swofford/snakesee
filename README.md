@@ -45,7 +45,7 @@ snakesee provides a Textual TUI dashboard for passively monitoring Snakemake wor
 - **Historical browsing** - Navigate through past workflow executions
 - **Time estimation** - Predicts remaining time from historical data
 - **Textual TUI** - Vim-style keyboard controls, filtering, and sorting
-- **Multiple layouts** - Full, compact, and minimal display modes
+- **Multiple layouts** - Full, stats, compact, and minimal display modes
 
 ## Why snakesee?
 
@@ -353,7 +353,7 @@ If lock files exist but no incomplete markers, snakesee falls back to checking l
 
 | Key | Action |
 |-----|--------|
-| `Tab` | Cycle layout (full/compact/minimal) |
+| `Tab` | Cycle layout (full/stats/compact/minimal) |
 | `/` | Filter rules by name |
 | `n` / `N` | Next/previous filter match |
 | `Esc` | Clear filter, return to latest log |
@@ -370,7 +370,7 @@ If lock files exist but no incomplete markers, snakesee falls back to checking l
 | Key | Action |
 |-----|--------|
 | `s` / `S` | Cycle sort table forward/backward |
-| `1-4` | Sort by column (press again to reverse) |
+| `1-8` | Sort by column (press again to reverse) |
 
 ### Modal Navigation (vim-style)
 

@@ -33,10 +33,13 @@ class TestBranding:
 
 
 class TestLayoutMode:
-    """``LayoutMode`` exposes the three supported layouts."""
+    """``LayoutMode`` exposes the four supported layouts."""
 
     def test_full_member(self) -> None:
         assert LayoutMode.FULL.value == "full"
+
+    def test_stats_member(self) -> None:
+        assert LayoutMode.STATS.value == "stats"
 
     def test_compact_member(self) -> None:
         assert LayoutMode.COMPACT.value == "compact"
@@ -44,8 +47,8 @@ class TestLayoutMode:
     def test_minimal_member(self) -> None:
         assert LayoutMode.MINIMAL.value == "minimal"
 
-    def test_three_modes(self) -> None:
-        assert len(list(LayoutMode)) == 3
+    def test_four_modes(self) -> None:
+        assert len(list(LayoutMode)) == 4
 
 
 class TestBackwardCompatAlias:
